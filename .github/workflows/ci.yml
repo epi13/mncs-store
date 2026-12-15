@@ -1,0 +1,83 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: "17 8 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: store-ci-${{ github.ref }}-${{ github.event_name }}
+  cancel-in-progress: true
+
+jobs:
+  store:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      CARGO_TARGET_DIR: ${{ runner.temp }}/mncs-language-target
+      MNCS_BIN: ${{ runner.temp }}/mncs-language-target/release/mncs
+      MNCS_EMBED_LIB: ${{ runner.temp }}/mncs-language-target/release/libmncs_embed.so
+      MNCS_LANGUAGE_ROOT: ${{ github.workspace }}/.dependencies/mncs-language
+      MNCS_LANGUAGE_REVISION: 18b22923613bb54875c5445cf16eaee31ede276b
+      MNCS_STDLIB_ROOT: ${{ github.workspace }}/.dependencies/mncs-stdlib
+      MNCS_STDLIB_REVISION: 7f1d3bae9ab676c45b73811cdb2e5827658c69ff
+      MNCS_STORE_ROOT: ${{ github.workspace }}
+      MNCS_STORE_ARTIFACT_CACHE: ${{ runner.temp }}/mncs-store-artifacts
+      MNCS_STORE_ARTIFACT: ""
+      MNCS_STORE_PYTHON: python
+      PYTHONPATH: python
+      PYTHONDONTWRITEBYTECODE: "1"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Checkout pinned Language runtime
+        uses: actions/checkout@v4
+        with:
+          repository: epi13/mncs-language
+          ref: 18b22923613bb54875c5445cf16eaee31ede276b
+          path: .dependencies/mncs-language
+          persist-credentials: false
+
+      - name: Checkout pinned standard library
+        uses: actions/checkout@v4
+        with:
+          repository: epi13/mncs-stdlib
+          ref: 7f1d3bae9ab676c45b73811cdb2e5827658c69ff
+          path: .dependencies/mncs-stdlib
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements-ci.txt
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Install pinned Python test requirements
+        run: python -m pip install -r requirements-ci.txt
+
+      - name: Build the selected Language CLI and embedding runtime
+        working-directory: .dependencies/mncs-language
+        run: cargo build --release -p mncs-cli -p mncs-embed
+
+      - name: Verify registered contracts and exact dependency revisions
+        run: python -m pytest tests/test_toolchain_compatibility.py -q -p no:cacheprovider
+
+      - name: Run focused native Store regressions
+        if: github.event_name != 'schedule' && github.event_name != 'workflow_dispatch'
+        run: >-
+          python -m pytest
+          tests/test_native_substrate.py
+          tests/test_embedded_store.py
+          -q -p no:cacheprovider
+
+      - name: Run the full bounded Store suite
+        if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+        run: timeout -s INT -k 10s 900s python -m pytest tests -q --durations=12 -p no:cacheprovider
