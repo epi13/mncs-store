@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import Any
 
 from .errors import StoreError, StoreIntegrityError, StoreResultCode
+from .filesystem import is_file_no_follow
 
 
 DIR_ENTRY_SCAN_BATCH = 2048
@@ -197,7 +198,7 @@ def _sweep_stage_artifacts(directory: Path) -> None:
         return
     for child in directory.iterdir():
         if child.name.startswith(".") and child.name.endswith(".stage"):
-            if child.is_file(follow_symlinks=False) or child.is_symlink():
+            if is_file_no_follow(child) or child.is_symlink():
                 child.unlink(missing_ok=True)
             elif child.is_dir():
                 shutil.rmtree(child, ignore_errors=True)
@@ -748,7 +749,7 @@ def _prune_generations_resumable(
                         if (
                             n < 0
                             or name != f"{n:016x}"
-                            or not path.is_file(follow_symlinks=False)
+                            or not is_file_no_follow(path)
                         ):
                             raise _ReclamationIncomplete("unknown generation artifact must be retained")
                         if n > head:
@@ -1008,7 +1009,7 @@ def _prune_generations_resumable(
                             len(name) != 70
                             or not name.endswith(".chunk")
                             or any(c not in "0123456789abcdef" for c in name[:64])
-                            or not cpath.is_file(follow_symlinks=False)
+                            or not is_file_no_follow(cpath)
                         ):
                             raise _ReclamationIncomplete("unknown chunk artifact must be retained")
                         cdig = bytes.fromhex(name[:64])
@@ -1194,7 +1195,7 @@ def _validate_backup_generation_inventory(
         raise StoreIntegrityError("Store generations directory is missing")
     by_num: dict[int, Path] = {}
     for entry in os.scandir(gen_dir):
-        if not entry.is_file(follow_symlinks=False):
+        if not is_file_no_follow(entry):
             raise StoreIntegrityError(f"Store backup encountered non-regular generation entry: {entry.name}")
         try:
             n = int(entry.name, 16)
@@ -1289,7 +1290,7 @@ def create_backup(
                 for de in entries:
                     if de.name.startswith(".") and de.name.endswith(".stage"):
                         continue
-                    if not de.is_file(follow_symlinks=False):
+                    if not is_file_no_follow(de):
                         raise StoreIntegrityError(f"backup encountered non-regular Store artifact: {subdir}/{de.name}")
                     if subdir == "generations" and de.name not in gen_set:
                         continue
