@@ -20,15 +20,11 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 45
     env:
-      CARGO_TARGET_DIR: ${{ runner.temp }}/mncs-language-target
-      MNCS_BIN: ${{ runner.temp }}/mncs-language-target/release/mncs
-      MNCS_EMBED_LIB: ${{ runner.temp }}/mncs-language-target/release/libmncs_embed.so
       MNCS_LANGUAGE_ROOT: ${{ github.workspace }}/.dependencies/mncs-language
       MNCS_LANGUAGE_REVISION: 18b22923613bb54875c5445cf16eaee31ede276b
       MNCS_STDLIB_ROOT: ${{ github.workspace }}/.dependencies/mncs-stdlib
       MNCS_STDLIB_REVISION: 7f1d3bae9ab676c45b73811cdb2e5827658c69ff
       MNCS_STORE_ROOT: ${{ github.workspace }}
-      MNCS_STORE_ARTIFACT_CACHE: ${{ runner.temp }}/mncs-store-artifacts
       MNCS_STORE_ARTIFACT: ""
       MNCS_STORE_PYTHON: python
       PYTHONPATH: python
@@ -59,6 +55,13 @@ jobs:
           cache-dependency-path: requirements-ci.txt
 
       - uses: dtolnay/rust-toolchain@stable
+
+      - name: Select isolated runtime and artifact-cache paths
+        run: |
+          echo "CARGO_TARGET_DIR=$RUNNER_TEMP/mncs-language-target" >> "$GITHUB_ENV"
+          echo "MNCS_BIN=$RUNNER_TEMP/mncs-language-target/release/mncs" >> "$GITHUB_ENV"
+          echo "MNCS_EMBED_LIB=$RUNNER_TEMP/mncs-language-target/release/libmncs_embed.so" >> "$GITHUB_ENV"
+          echo "MNCS_STORE_ARTIFACT_CACHE=$RUNNER_TEMP/mncs-store-artifacts" >> "$GITHUB_ENV"
 
       - name: Install pinned Python test requirements
         run: python -m pip install -r requirements-ci.txt
