@@ -1,7 +1,7 @@
 {
   "schema_version": "mncs-family.repository-manifest/v0alpha1",
   "repository": "mncs-store",
-  "revision": 15,
+  "revision": 16,
   "manifest_location": "in-repository",
   "authority": {
     "note": "Store owns durable identity, representation, generations, integrity, placement, and recovery."
@@ -383,6 +383,21 @@
         "evidence_refs": [
           "docs/consumer-contracts.md",
           "docs/pressure-reconciliation.md"
+        ]
+      },
+      {
+        "contract": "mncs-language.compiler-runtime",
+        "envelope": {
+          "op": "exact",
+          "version": "1"
+        },
+        "required": true,
+        "scope": "CLI and embedding runtime used to compile and execute Store workloads",
+        "evidence_refs": [
+          "scripts/provider.py",
+          "tests/test_provider.py",
+          "tests/test_toolchain_compatibility.py",
+          "tests/README.md"
         ]
       },
       {

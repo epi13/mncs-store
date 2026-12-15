@@ -99,3 +99,16 @@ Native calls retain semantic step budgets; the aggregate process budget also
 bounds infrastructure failures. No separate scheduler or receipt layer is
 introduced. Native MNCS tests already compile once and batch through embed;
 this frozen host filesystem/fault-injection oracle retains its distinct role.
+
+## Continuous verification
+
+`.github/workflows/ci.yml` builds the Language CLI and embedding library from
+the pinned `mncs-language` revision and selects a pinned `mncs-stdlib` checkout.
+`tests/test_toolchain_compatibility.py` verifies those exact revisions, the
+Store's declared source-profile range, compiler-runtime contract, stdlib
+contract, and the selected CLI/embed outputs. Pull requests and all branch
+pushes run that check plus the focused native-substrate and embedded-store
+regressions. A weekly scheduled run and manual dispatch run the full suite
+under the 900-second diagnostic budget above; an interrupted run is not a
+passing verification. Update the two dependency revisions in the workflow and
+their matching environment values together when selecting a new toolchain.
