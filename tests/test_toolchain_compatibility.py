@@ -7,7 +7,6 @@ import os
 import subprocess
 from pathlib import Path
 
-
 ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -86,4 +85,7 @@ def test_selected_runtime_contracts_and_pinned_revisions_are_compatible():
     embed = Path(os.environ["MNCS_EMBED_LIB"]).resolve()
     assert cli.is_file(), f"selected Language CLI missing: {cli}"
     assert embed.is_file(), f"selected Language embed library missing: {embed}"
+    assert cli == language_root / "target/release/mncs"
+    assert embed == language_root / "target/release/libmncs_embed.so"
+    assert cli.is_relative_to(language_root)
     assert cli.parent == embed.parent

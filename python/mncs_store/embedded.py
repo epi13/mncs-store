@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import Callable, Iterator, Sequence
 
 from .errors import BatchCommitResult, CommitResult, StoreError, StoreIntegrityError, StoreResultCode
+from .filesystem import is_file_no_follow
 from .reclamation import (
     _ReclamationBudget,
     _ReclamationIncomplete,
@@ -4089,7 +4090,7 @@ class EmbeddedStore:
                 except ValueError:
                     generation = -1
                 if (generation < 0 or path.name != f"{generation:016x}"
-                        or not path.is_file(follow_symlinks=False)):
+                        or not is_file_no_follow(path)):
                     report["unknown_files"] += 1
                     continue
                 size = path.stat(follow_symlinks=False).st_size
@@ -4195,7 +4196,7 @@ class EmbeddedStore:
                     except ValueError:
                         n = -1
                     if (n < 0 or path.name != f"{n:016x}"
-                            or not path.is_file(follow_symlinks=False)):
+                            or not is_file_no_follow(path)):
                         raise _ReclamationIncomplete("unknown generation artifact must be retained")
                     if n > head:
                         raise _ReclamationIncomplete("uncommitted generation requires recovery investigation")
@@ -4251,7 +4252,7 @@ class EmbeddedStore:
                         name = path.name
                         if (len(name) != 70 or not name.endswith(".chunk")
                                 or any(c not in "0123456789abcdef" for c in name[:64])
-                                or not path.is_file(follow_symlinks=False)):
+                                or not is_file_no_follow(path)):
                             raise _ReclamationIncomplete("unknown chunk artifact must be retained")
                         if name not in budget.chunks and self.session.prune_decide(False) == 0:
                             candidates.append((Path(path.path), path.stat(follow_symlinks=False).st_size))
