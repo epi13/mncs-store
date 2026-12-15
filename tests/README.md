@@ -106,8 +106,8 @@ this frozen host filesystem/fault-injection oracle retains its distinct role.
 the pinned `mncs-language` revision and selects a pinned `mncs-stdlib` checkout.
 `tests/test_toolchain_compatibility.py` verifies those exact revisions, the
 Store's declared source-profile range, compiler-runtime contract, stdlib
-contract, and the selected CLI/embed outputs. Pull requests and pushes to
-`main` run that check plus the focused native-substrate and embedded-store
+contract, and the selected CLI/embed outputs. Pull requests and all branch
+pushes run that check plus the focused native-substrate and embedded-store
 regressions. A weekly scheduled run and manual dispatch run the full suite
 under the 900-second diagnostic budget above; an interrupted run is not a
 passing verification. Update the two dependency revisions in the workflow and
