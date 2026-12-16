@@ -304,9 +304,9 @@ class EmbeddedStore:
             self._commit_feed_generation: int | None = None
             self._commit_feed: bytes | None = None
             self._domain_index_generation: int | None = None
-            self._domain_index: tuple[tuple[_Entry, bytes, bytes], ...] = ()
+            self._domain_index: list[tuple[_Entry, bytes, bytes]] = []
             self._domain_entries_by_key: dict[tuple[bytes, bytes], _Entry] = {}
-            self._domain_entries_by_schema: dict[bytes, tuple[tuple[_Entry, bytes], ...]] = {}
+            self._domain_entries_by_schema: dict[bytes, list[tuple[_Entry, bytes]]] = {}
             self._entry_index_generation: int | None = None
             self._entries_by_binding: dict[bytes, _Entry] = {}
             # A single exact-generation metadata view avoids reparsing an
@@ -1169,10 +1169,9 @@ class EmbeddedStore:
         self._logical_ids_by_identity = {}
         self._commit_feed_generation = None
         self._commit_feed = None
-        self._domain_index_generation = None
-        self._domain_index = ()
-        self._domain_entries_by_key = {}
-        self._domain_entries_by_schema = {}
+        # The domain binding index is an independent generation-scoped cache.
+        # Publications advance it in place, while a generation mismatch makes
+        # the next domain query rebuild it from authoritative Store records.
 
     def _rebuild_lookup_maps(self, projection: tuple[StoredObject, ...]) -> None:
         by_binding = {item.binding_id: item for item in projection}
@@ -3697,7 +3696,7 @@ class EmbeddedStore:
         self,
         generation: int,
         indexed: tuple[tuple[_Entry, bytes, bytes], ...],
-    ) -> tuple[tuple[_Entry, bytes, bytes], ...]:
+    ) -> list[tuple[_Entry, bytes, bytes]]:
         by_key: dict[tuple[bytes, bytes], _Entry] = {}
         by_schema_list: dict[bytes, list[tuple[_Entry, bytes]]] = {}
         for entry, schema, identity in indexed:
@@ -3706,17 +3705,15 @@ class EmbeddedStore:
                 raise StoreIntegrityError("Store generation repeats a domain binding")
             by_key[key] = entry
             by_schema_list.setdefault(schema, []).append((entry, identity))
-        self._domain_index_generation = generation
-        self._domain_index = indexed
+        self._domain_index = list(indexed)
         self._domain_entries_by_key = by_key
-        self._domain_entries_by_schema = {
-            schema: tuple(entries) for schema, entries in by_schema_list.items()
-        }
-        return indexed
+        self._domain_entries_by_schema = by_schema_list
+        self._domain_index_generation = generation
+        return self._domain_index
 
     def _domain_binding_index(
         self, generation: int
-    ) -> tuple[tuple[_Entry, bytes, bytes], ...]:
+    ) -> list[tuple[_Entry, bytes, bytes]]:
         if self._domain_index_generation == generation:
             return self._domain_index
 
@@ -3779,7 +3776,7 @@ class EmbeddedStore:
         self,
         generation: int,
         previous_entries: list[_Entry],
-        previous_index: tuple[tuple[_Entry, bytes, bytes], ...] | None,
+        previous_index: list[tuple[_Entry, bytes, bytes]] | None,
         additions: tuple[tuple[_Entry, bytes, bytes], ...],
     ) -> None:
         """Carry verified binding metadata across this process's own append.
@@ -3789,9 +3786,26 @@ class EmbeddedStore:
         Keeping it generation-scoped avoids rereading every binding after
         each small Store publication.
         """
-        if previous_index is None or len(previous_index) != len(previous_entries):
+        if (
+            previous_index is None
+            or self._domain_index_generation != generation - 1
+            or previous_index is not self._domain_index
+            or len(previous_index) != len(previous_entries)
+        ):
             return
-        self._set_domain_index(generation, (*previous_index, *additions))
+
+        by_key = self._domain_entries_by_key
+        by_schema = self._domain_entries_by_schema
+        addition_keys = [(schema, identity) for _entry, schema, identity in additions]
+        if (len(set(addition_keys)) != len(addition_keys)
+                or any(key in by_key for key in addition_keys)):
+            raise StoreIntegrityError("Store generation repeats a domain binding")
+
+        for entry, schema, identity in additions:
+            by_key[(schema, identity)] = entry
+            by_schema.setdefault(schema, []).append((entry, identity))
+            previous_index.append((entry, schema, identity))
+        self._domain_index_generation = generation
 
     def find_bound_objects(
         self,

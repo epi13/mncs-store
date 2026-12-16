@@ -344,6 +344,11 @@ def test_generation_scoped_domain_index_advances_across_small_publications(
         assert [item.domain_identity for item in store.find_bound_objects(
             b"test.domain/1", b"first"
         )] == [b"first"]
+        cached_index = store._domain_index
+        cached_keys = store._domain_entries_by_key
+        cached_schemas = store._domain_entries_by_schema
+        cached_schema_entries = cached_schemas[b"test.domain/1"]
+
         second = store.put_bound_object(
             domain_schema=b"test.domain/1",
             domain_identity=b"second",
@@ -354,6 +359,11 @@ def test_generation_scoped_domain_index_advances_across_small_publications(
         assert second.code is StoreResultCode.COMMITTED
         assert store._domain_index_generation == 2
         assert len(store._domain_index) == 2
+        assert store._domain_index is cached_index
+        assert store._domain_entries_by_key is cached_keys
+        assert store._domain_entries_by_schema is cached_schemas
+        assert cached_schemas[b"test.domain/1"] is cached_schema_entries
+        assert (b"test.domain/1", b"second") in cached_keys
         assert [item.domain_identity for item in store.find_bound_objects(
             b"test.domain/1", b"second"
         )] == [b"second"]
@@ -368,6 +378,11 @@ def test_generation_scoped_domain_index_advances_across_small_publications(
         assert batch.code is StoreResultCode.COMMITTED
         assert store._domain_index_generation == 3
         assert len(store._domain_index) == 4
+        assert store._domain_index is cached_index
+        assert store._domain_entries_by_key is cached_keys
+        assert store._domain_entries_by_schema is cached_schemas
+        assert cached_schemas[b"test.domain/1"] is cached_schema_entries
+        assert (b"test.domain/1", b"fourth") in cached_keys
         assert [item.domain_identity for item in store.find_bound_objects(
             b"test.domain/1", b"fourth"
         )] == [b"fourth"]
