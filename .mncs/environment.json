@@ -21,6 +21,7 @@
     {
       "identity": "mncs-store:adaptive",
       "required": true,
+      "probe_timeout_seconds": 15,
       "probe": {"capability": "mncs-store:adaptive-status", "argv": []},
       "response_schema": "mncs.store.provider-result/1",
       "ready_when": {"/state": "ready"}
