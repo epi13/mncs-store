@@ -1326,6 +1326,151 @@ class EmbeddedStore:
         self._commit_feed = feed
         return feed
 
+    def make_projection_state(
+        self,
+        projection: bytes,
+        canonical_generation: int,
+        observed_generation: int,
+        verification: int,
+        status: int,
+        evidence: bytes,
+        supersedes: bytes = b"\x00" * 32,
+    ) -> bytes:
+        """Encode one verified PJ v1 ProjectionState record via native MNCS."""
+
+        return self.session.encode_projection(
+            projection,
+            canonical_generation,
+            observed_generation,
+            verification,
+            status,
+            evidence,
+            supersedes,
+        )
+
+    def put_projection_state(
+        self,
+        projection: bytes,
+        canonical_generation: int,
+        observed_generation: int,
+        verification: int,
+        status: int,
+        evidence: bytes,
+        *,
+        supersedes: bytes = b"\x00" * 32,
+        relations: tuple[bytes, ...] | list[bytes] = (),
+        provenance: tuple[bytes, ...] | list[bytes] = (),
+        expected_generation: int | None = None,
+    ) -> tuple[bytes, int, bytes]:
+        """Persist one validated PJ v1 projection receipt as a bound Store object."""
+
+        raw = self.make_projection_state(
+            projection,
+            canonical_generation,
+            observed_generation,
+            verification,
+            status,
+            evidence,
+            supersedes,
+        )
+        identity = f"pj:{bytes(projection).hex()}:g{canonical_generation}:o{observed_generation}".encode("utf-8")
+        exp_gen = self.current_generation if expected_generation is None else expected_generation
+        res = self.put_bound_object(
+            domain_schema=b"mncs.store.projection/1",
+            domain_identity=identity,
+            descriptor=b"PJ\x01\x00",
+            payload=raw,
+            expected_generation=exp_gen,
+            relations=relations,
+            provenance=provenance,
+        )
+        return raw, res.generation, res.logical_id
+
+    def commit_delta(self, generation: int | None = None) -> dict[str, Any]:
+        """Return exact per-generation delta records (MR v2, MP v1, PJ v1, MC v1) for incremental Index sync."""
+
+        selected_generation = self.current_generation if generation is None else int(generation)
+        if selected_generation < 0:
+            raise StoreError(StoreResultCode.DENIED, "Store generation must be non-negative")
+        path = self.path / "generations" / f"{selected_generation:016x}"
+        if not path.is_file():
+            raise StoreError(StoreResultCode.NOT_FOUND, f"Store generation {selected_generation} not found")
+        raw = path.read_bytes()
+        if raw[:2] == GENERATION_DELTA_MAGIC:
+            _parent, delta_entries, delta_relations, delta_provenance = self._parse_generation_delta_parts(
+                raw, selected_generation
+            )
+        elif raw[:2] == GENERATION_MAGIC:
+            all_entries, all_relations, all_provenance = self._parse_generation_parts(
+                raw, selected_generation
+            )
+            if selected_generation == 0:
+                delta_entries = all_entries
+                delta_relations = all_relations
+                delta_provenance = all_provenance
+            else:
+                prev_entries, prev_relations, prev_provenance = self._read_generation_parts(
+                    selected_generation - 1
+                )
+                prev_map = {e.logical_id: (e.representation_root, e.binding_id) for e in prev_entries}
+                delta_entries = [
+                    e for e in all_entries
+                    if prev_map.get(e.logical_id) != (e.representation_root, e.binding_id)
+                ]
+                delta_relations = all_relations[len(prev_relations):]
+                delta_provenance = all_provenance[len(prev_provenance):]
+        else:
+            raise StoreIntegrityError("Store generation encoding is unknown")
+
+        projections: list[bytes] = []
+        for entry in delta_entries:
+            try:
+                domain_schema, _domain_id, _logical, _content, _root, _gen = self._read_binding(
+                    entry.binding_id, root=entry.representation_root
+                )
+            except Exception:
+                domain_schema = None
+            if domain_schema == b"mncs.store.projection/1":
+                obj = self._read_entry(entry, selected_generation, verify_payload=True)
+                payload = bytes(obj.payload)
+                self.session.validate_projection(payload)
+                projections.append(payload)
+
+        feed = self.session.encode_commit_feed(
+            selected_generation,
+            len(delta_entries),
+            len(delta_relations),
+            len(delta_provenance),
+            self._hash(raw),
+        )
+        return {
+            "generation": selected_generation,
+            "feed": feed,
+            "relations": delta_relations,
+            "provenance": delta_provenance,
+            "projections": projections,
+            "object_count": len(delta_entries),
+        }
+
+    def commits_since(
+        self,
+        after_generation: int,
+        *,
+        max_generations: int = 256,
+    ) -> list[dict[str, Any]]:
+        """Return ordered per-generation delta commits strictly after `after_generation` up to HEAD."""
+
+        if after_generation < -1:
+            raise StoreError(StoreResultCode.DENIED, "after_generation must be >= -1")
+        if max_generations < 1:
+            raise StoreError(StoreResultCode.DENIED, "max_generations must be >= 1")
+        head = self.current_generation
+        if after_generation >= head:
+            return []
+        start = after_generation + 1
+        end = min(head, start + max_generations - 1)
+        return [self.commit_delta(gen) for gen in range(start, end + 1)]
+
     def _valid_generation_bytes(self, generation: int, raw: bytes) -> bool:
         try:
             entries, _relations, _provenance = self._generation_parts_from_bytes(

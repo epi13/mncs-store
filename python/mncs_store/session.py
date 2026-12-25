@@ -117,6 +117,10 @@ def as_int(value: dict[str, Any]) -> int:
     return int(value["integer"]["value"])
 
 
+def as_bool(value: dict[str, Any]) -> bool:
+    return bool(value["boolean"]["value"])
+
+
 def as_bytes(value: dict[str, Any]) -> bytes:
     return bytes(item["byte"]["value"] for item in value["sequence"]["values"])
 
@@ -806,6 +810,64 @@ class StoreSession:
         if as_int(_returned(output)) != 0:
             raise StoreError(StoreResultCode.INTEGRITY_FAILURE, "Store commit feed validation failed")
         return raw
+
+    def encode_projection(
+        self,
+        projection: bytes,
+        canonical_generation: int,
+        observed_generation: int,
+        verification: int,
+        status: int,
+        evidence: bytes,
+        supersedes: bytes = b"\x00" * 32,
+    ) -> bytes:
+        """Encode and validate one PJ v1 StoreProjectionState record through MNCS."""
+
+        proj_bytes = bytes(projection)
+        ev_bytes = bytes(evidence)
+        sup_bytes = bytes(supersedes)
+        if len(proj_bytes) != 32 or len(ev_bytes) != 32 or len(sup_bytes) != 32:
+            raise StoreError(StoreResultCode.DENIED, "Store projection identity width is invalid")
+        output = self.call(
+            "store.projection.v1",
+            "encode_fields",
+            [
+                bytes_value(proj_bytes),
+                u64(canonical_generation),
+                u64(observed_generation),
+                u64(verification),
+                u64(status),
+                bytes_value(ev_bytes),
+                bytes_value(sup_bytes),
+            ],
+        )
+        raw = as_bytes(_returned(output))
+        self.validate_projection(raw)
+        return raw
+
+    def validate_projection(self, raw: bytes) -> int:
+        """Validate a 132-byte PJ v1 record natively through store.projection.v1."""
+
+        raw = bytes(raw)
+        if len(raw) != 132:
+            raise StoreError(StoreResultCode.INTEGRITY_FAILURE, "Store projection width is invalid")
+        output = self.call("store.projection.v1", "validate_exact", [bytes_value(raw)])
+        code = as_int(_returned(output))
+        if code != 0:
+            raise StoreError(
+                StoreResultCode.INTEGRITY_FAILURE,
+                f"Store projection validation failed (code {code})",
+            )
+        return code
+
+    def projection_is_current(self, raw: bytes) -> bool:
+        """Evaluate native store.projection.v1::is_current on a validated PJ v1 record."""
+
+        raw = bytes(raw)
+        if len(raw) != 132:
+            raise StoreError(StoreResultCode.INTEGRITY_FAILURE, "Store projection width is invalid")
+        output = self.call("store.projection.v1", "is_current", [bytes_value(raw)])
+        return as_bool(_returned(output))
 
     # ---- adaptive representations: MNCS-decided, host-transported ----
     #

@@ -12,6 +12,7 @@ use store.publication;
 use store.relationship;
 use store.provenance;
 use store.commit_feed;
+use store.projection;
 use store.semantic_state;
 use store.content;
 use store.codec;
