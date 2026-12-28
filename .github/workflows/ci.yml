@@ -186,6 +186,29 @@ jobs:
               assert run(["get", "1", "1", "1"]).stdout == b"v1"
               assert json.loads(run(["put-projection", "idx", "3", "3", "1", "0"], b"ev").stdout)["is_current"] is True
               assert json.loads(run(["get-projection", "idx"]).stdout)["is_current"] is True
+              # Uncommitted gen isolation, unrelated.tmp preservation, and unknown-reachability refusal
+              d2 = tempfile.mkdtemp()
+              try:
+                  run2 = lambda args, inp=b"": subprocess.run([MNCS, "run-app", APP, "--library", os.path.join(STORE, "src"), "--library", STDLIB, "--library", PLAT, "--grant-fs", f"fs_root={d2}", "--step-budget", "32000000", "--"] + args, input=inp, capture_output=True)
+                  assert run2(["put", "1", "1"], b"first").returncode == 0
+                  sh = open(os.path.join(d2, "head.dat"), "rb").read()
+                  assert run2(["put", "1", "1"], b"second").returncode == 0
+                  open(os.path.join(d2, "head.dat"), "wb").write(sh)
+                  assert run2(["get", "1", "1"]).stdout == b"first"
+                  assert run2(["get", "1", "1", "2"]).returncode == 1
+                  assert run2(["pin", "2"]).returncode == 1
+                  open(os.path.join(d2, "unrelated.tmp"), "wb").write(b"KEEP")
+                  assert run2(["recover"]).returncode == 0
+                  assert open(os.path.join(d2, "unrelated.tmp"), "rb").read() == b"KEEP"
+                  assert not os.path.exists(os.path.join(d2, "gen_0002.dat"))
+                  assert run2(["pin", "1"]).returncode == 0
+                  assert run2(["put", "1", "1"], b"third").returncode == 0
+                  cb = sorted(f for f in os.listdir(d2) if f.startswith("chk_"))
+                  open(os.path.join(d2, "gen_0001.dat"), "wb").write(b"CORRUPT")
+                  assert run2(["reclaim"]).returncode == 1
+                  assert sorted(f for f in os.listdir(d2) if f.startswith("chk_")) == cb
+              finally:
+                  shutil.rmtree(d2, ignore_errors=True)
           finally:
               shutil.rmtree(d, ignore_errors=True)
           print("Live Gen-10 native Store CLI CI verification PASSED")

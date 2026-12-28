@@ -548,6 +548,9 @@ fn get_object(ns: u32, serial: u64, opt_gen: u64) -> (result: ReadResult)
     if !head.valid {
         return ReadResult { ok: false, generation: 0, content_hash: zero32(), payload: [], error_code: 2 };
     }
+    if opt_gen > head.generation {
+        return ReadResult { ok: false, generation: opt_gen, content_hash: zero32(), payload: [], error_code: 4 };
+    }
     let target_gen: u64 = select(opt_gen > 0, opt_gen, head.generation);
     let gr: GenRecord = load_gen(target_gen);
     if !gr.valid {
@@ -597,9 +600,35 @@ fn verify_one_chunk(acc: ChunkVerifyAcc, tbl: BindingTable, i: u64) -> (result: 
 }
 
 fn is_tmp_name(nm: [byte; up_to 64]) -> (result: bool) {
-    if nm.len < 8 { return false; }
+    // Only match Store-owned temporary staging artifacts:
+    //   tmp_head.tmp (12B)
+    //   tmp_gen_NNNN.tmp (16B)
+    //   tmp_<16hex>.tmp (24B)
+    //   tpj_<16hex>.tmp (24B)
+    if nm.len < 12 { return false; }
     let n: u64 = nm.len;
-    return nm[n -% 4] == 46 && nm[n -% 3] == 116 && nm[n -% 2] == 109 && nm[n -% 1] == 112;
+    let ends_tmp: bool = nm[n -% 4] == 46 && nm[n -% 3] == 116 && nm[n -% 2] == 109 && nm[n -% 1] == 112;
+    if !ends_tmp { return false; }
+    if n == 12 {
+        return fsd.bytes_eq_64(nm, head_tmp_name());
+    }
+    if n == 16 {
+        return nm[0] == 116 && nm[1] == 109 && nm[2] == 112 && nm[3] == 95
+            && nm[4] == 103 && nm[5] == 101 && nm[6] == 110 && nm[7] == 95;
+    }
+    if n == 24 {
+        let is_chk_tmp: bool = nm[0] == 116 && nm[1] == 109 && nm[2] == 112 && nm[3] == 95;
+        let is_pj_tmp: bool = nm[0] == 116 && nm[1] == 112 && nm[2] == 106 && nm[3] == 95;
+        return is_chk_tmp || is_pj_tmp;
+    }
+    return false;
+}
+
+fn is_pin_file_name(nm: [byte; up_to 64]) -> (result: bool) {
+    // "pin_NNNN.dat" (12 bytes)
+    if nm.len != 12 { return false; }
+    return nm[0] == 112 && nm[1] == 105 && nm[2] == 110 && nm[3] == 95
+        && nm[8] == 46 && nm[9] == 100 && nm[10] == 97 && nm[11] == 116;
 }
 
 fn count_tmps_step(c: u64, i: u64, lim: u64) -> (result: u64)
@@ -678,7 +707,7 @@ fn find_uncommitted_target(found: u64, i: u64, lim: u64, head_gen: u64) -> (resu
     if found < 1024 || i >= lim { return found; }
     let nm: [byte; up_to 64] = fs_entry_name_at(i);
     if is_tmp_name(nm) { return i; }
-    if is_gen_file_name(nm) {
+    if is_gen_file_name(nm) || is_pin_file_name(nm) {
         let gnum: u64 = parse_4digit(nm, 4);
         if gnum > head_gen && gnum < 999999 { return i; }
     }
@@ -742,20 +771,38 @@ fn pin_gen(gen: u64) -> (ok: bool)
     effect fs_read authorized_by fs_root
     effect fs_write authorized_by fs_root
 {
+    let lk: fsd.DurableOpReceipt = fsd.fs_lock_acquire(lock_name(), lock_holder());
+    if lk.status != 0 { return false; }
+    let head: HeadRecord = load_head();
+    if !head.valid || gen == 0 || gen > head.generation {
+        let _: bool = fsd.fs_lock_release(lock_name());
+        return false;
+    }
     let gr: GenRecord = load_gen(gen);
-    if !gr.valid { return false; }
+    if !gr.valid {
+        let _: bool = fsd.fs_lock_release(lock_name());
+        return false;
+    }
     let r: fsd.DurableOpReceipt = fsd.fs_durable_create(pin_filename(gen), [80, 73, 78, 49]);
+    let _: bool = fsd.fs_lock_release(lock_name());
     return r.status == 0;
 }
 
 fn unpin_gen(gen: u64) -> (ok: bool)
     capability fs_root
     effect fs_list authorized_by fs_root
+    effect fs_read authorized_by fs_root
     effect fs_write authorized_by fs_root
 {
+    let lk: fsd.DurableOpReceipt = fsd.fs_lock_acquire(lock_name(), lock_holder());
+    if lk.status != 0 { return false; }
     let idx: u64 = fsd.fs_find_entry(pin_filename(gen));
-    if idx >= 1024 { return false; }
+    if idx >= 1024 {
+        let _: bool = fsd.fs_lock_release(lock_name());
+        return false;
+    }
     let _: u64 = fs_delete_at(idx);
+    let _: bool = fsd.fs_lock_release(lock_name());
     return true;
 }
 
@@ -866,6 +913,33 @@ fn count_pinned_step(c: u64, i: u64, lim: u64, head_gen: u64) -> (result: u64)
     return c;
 }
 
+fn check_retained_gen_valid_step(ok: bool, i: u64, lim: u64, head_gen: u64) -> (result: bool)
+    capability fs_root
+    effect fs_list authorized_by fs_root
+    effect fs_read authorized_by fs_root
+{
+    if !ok || i >= lim { return ok; }
+    let nm: [byte; up_to 64] = fs_entry_name_at(i);
+    if !is_gen_file_name(nm) { return ok; }
+    let gnum: u64 = parse_4digit(nm, 4);
+    if gnum > head_gen { return ok; }
+    let gr: GenRecord = load_gen(gnum);
+    return gr.valid;
+}
+
+fn all_retained_gens_valid(head_gen: u64) -> (result: bool)
+    capability fs_root
+    effect fs_list authorized_by fs_root
+    effect fs_read authorized_by fs_root
+{
+    let cnt: u64 = fs_list_count();
+    let lim: u64 = select(cnt <= 1024, cnt, 1024);
+    iterate i up_to 1024 carrying ok: bool = true {
+        next ok = check_retained_gen_valid_step(ok, i, lim, head_gen);
+    }
+    return ok;
+}
+
 fn reclaim_store() -> (result: ReclaimReport)
     capability fs_root
     effect fs_list authorized_by fs_root
@@ -880,6 +954,11 @@ fn reclaim_store() -> (result: ReclaimReport)
     if !head.valid {
         let _: bool = fsd.fs_lock_release(lock_name());
         return ReclaimReport { ok: false, head_gen: 0, deleted_gens: 0, deleted_chunks: 0, preserved_pinned: 0, error_code: 2 };
+    }
+    // Never delete chunks when reachability is unknown (e.g. corrupt retained/pinned manifest).
+    if !all_retained_gens_valid(head.generation) {
+        let _: bool = fsd.fs_lock_release(lock_name());
+        return ReclaimReport { ok: false, head_gen: head.generation, deleted_gens: 0, deleted_chunks: 0, preserved_pinned: 0, error_code: 4 };
     }
     iterate gp up_to 32 carrying dg: u64 = 0 {
         next dg = reclaim_one_gen(dg, head.generation);
