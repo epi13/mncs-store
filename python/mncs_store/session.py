@@ -368,6 +368,21 @@ class StoreSession:
             if temporary is not None:
                 shutil.rmtree(temporary, ignore_errors=True)
 
+    def _compile_workspace(self) -> tempfile.TemporaryDirectory:
+        """Keep standalone compiler output beside its cache, outside shared tmp quotas."""
+        prefix = "mncs-store-artifact-"
+        if self._command_executor is None:
+            try:
+                root = self._artifact_cache_root()
+                root.mkdir(mode=0o700, parents=True, exist_ok=True)
+                if shutil.disk_usage(root).free >= STORE_ARTIFACT_MAX_BYTES:
+                    return tempfile.TemporaryDirectory(prefix=prefix, dir=root)
+            except OSError:
+                # A missing or read-only cache must not prevent a standalone build.
+                pass
+        # Injected runners own path visibility and their temporary storage policy.
+        return tempfile.TemporaryDirectory(prefix=prefix)
+
     def _compile_artifact(self) -> bytes:
         cls = type(self)
         with cls._artifact_lock:
@@ -422,7 +437,7 @@ class StoreSession:
                 cls._artifact_key = key
                 cls._last_artifact_cache_hit = True
                 return cached
-            with tempfile.TemporaryDirectory(prefix="mncs-store-artifact-") as output:
+            with self._compile_workspace() as output:
                 command = [
                     str(compiler),
                     "compile",

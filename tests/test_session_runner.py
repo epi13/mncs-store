@@ -263,3 +263,56 @@ def test_retained_store_call_batch_uses_one_abi_crossing() -> None:
     assert session.call_count == 2
     assert session.batch_count == 1
     assert session._library.requests[1]["step_budget"] == 32
+
+
+@pytest.mark.parametrize("mode", ["quota", "readonly", "compiler-failure"])
+def test_standalone_compile_scratch(tmp_path, monkeypatch, mode):
+    """A cache miss needs one private output tree, even if system temp is full."""
+    import errno
+
+    store = tmp_path / "store"
+    source = store / "src/store/application.mncs"
+    source.parent.mkdir(parents=True)
+    source.write_text("module store.application;")
+    compiler = tmp_path / "mncs"
+    compiler.write_bytes(b"fixture")
+    cache = tmp_path / "cache"
+    if mode == "readonly":
+        cache.write_bytes(b"occupied")
+    monkeypatch.setattr(session_module, "_store_root", lambda: store)
+    monkeypatch.setenv("MNCS_BIN", str(compiler))
+    monkeypatch.setenv("MNCS_STORE_ARTIFACT_CACHE", str(cache))
+    monkeypatch.setenv("MNCS_STDLIB_ROOT", "")
+    monkeypatch.delenv("MNCS_STORE_ARTIFACT", raising=False)
+    monkeypatch.setattr(StoreSession, "_artifact", None)
+    monkeypatch.setattr(StoreSession, "_artifact_key", None)
+    original = session_module.tempfile.TemporaryDirectory
+    outputs = []
+
+    def temporary(*args, **kwargs):
+        if kwargs.get("dir") is None:
+            if mode == "quota":
+                raise OSError(errno.EDQUOT, "temporary quota exceeded")
+            kwargs["dir"] = tmp_path
+        return original(*args, **kwargs)
+
+    def run(command, **options):
+        directory = Path(command[command.index("--output-dir") + 1])
+        outputs.append(directory)
+        assert directory.parent == (tmp_path if mode == "readonly" else cache)
+        assert options["timeout"] == STORE_ARTIFACT_COMPILE_TIMEOUT_SECONDS
+        (directory / "backend.json").write_bytes(b"new artifact")
+        return SimpleNamespace(returncode=int(mode == "compiler-failure"),
+                               stderr=b"compile refused", stdout=b"")
+
+    monkeypatch.setattr(session_module.tempfile, "TemporaryDirectory", temporary)
+    monkeypatch.setattr(session_module.subprocess, "run", run)
+    session = object.__new__(StoreSession)
+    session._command_executor = None
+    if mode == "compiler-failure":
+        with pytest.raises(StoreError, match="compile refused"):
+            session._compile_artifact()
+        assert not list(cache.glob("*/backend.json"))
+    else:
+        assert session._compile_artifact() == b"new artifact"
+    assert len(outputs) == 1 and not outputs[0].exists()
