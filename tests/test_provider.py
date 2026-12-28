@@ -204,3 +204,105 @@ def test_environment_definition_matches_project_scoped_authority():
     assert extras <= declared_toolchains
     assert "mncs-environment" not in repositories
 
+
+def test_embedded_contracts_use_only_the_selected_store(tmp_path):
+    from mncs_store import EmbeddedStore, StoreError
+
+    root = tmp_path / "committed"
+    with EmbeddedStore(root) as store:
+        store.put_bound_object(
+            domain_schema=b"example",
+            domain_identity=b"first",
+            descriptor=b"v1",
+            payload=b"payload",
+            expected_generation=0,
+        )
+        raw, generation, _ = store.put_projection_state(
+            b"p" * 32,
+            2,
+            1,
+            1,
+            1,
+            b"e" * 32,
+            expected_generation=1,
+        )
+        feed = store.commit_feed(generation)
+        with pytest.raises(StoreError, match="payload bound"):
+            store.get_bound_object(b"example", b"first", max_payload_bytes=6)
+        with pytest.raises(StoreError, match="invalid payload bound"):
+            store.get_bound_object(b"example", b"first", max_payload_bytes=True)
+        assert (
+            store.get_bound_object(b"example", b"first", max_payload_bytes=7).payload
+            == b"payload"
+        )
+
+    # Exercise precisely the installed invocation layout with the selected CI pair.
+    (tmp_path / "mncs-gen10").symlink_to(LANGUAGE / "target/release/mncs")
+    env = {
+        "MNCS_STORE_READ_ROOT": str(root),
+        "PATH": str(tmp_path) + os.pathsep + os.environ["PATH"],
+    }
+    entries = {
+        row["contract"]: row
+        for row in json.loads((ROOT / ".mncs/project.json").read_text())["contracts"][
+            "provides"
+        ]
+    }
+
+    def query(name, values, success=True):
+        row = entries[name]
+        assert row["effects"] == ["read"]
+        assert row["invocation"] == {
+            "kind": "python",
+            "path": "scripts/provider.py",
+            "fixed_argv": [name],
+        }
+        process, receipt = invoke(name, extra=["--query", json.dumps(values)], env=env)
+        if not success:
+            assert process.returncode == 2 and receipt["status"] == "error"
+            assert "result" not in receipt
+            return receipt["diagnostic"]["code"]
+        assert process.returncode == 0, receipt
+        assert receipt["status"] == "ok"
+        return receipt["result"]
+
+    def snapshot():
+        return {
+            p.relative_to(root): p.read_bytes() for p in root.rglob("*") if p.is_file()
+        }
+
+    before = snapshot()
+    key = {"schema_hex": b"example".hex(), "identity_hex": b"first".hex()}
+    assert query("persistent-object", key)["payload"] == {"hex": b"payload".hex()}
+    assert query("commit-feed", {"generation": generation})["feed"] == {
+        "hex": feed.hex()
+    }
+    pj_key = ("pj:" + "70" * 32 + ":g2:o1").encode().hex()
+    projection = query("projection-state", {"identity_hex": pj_key})
+    assert projection["current"] is False and projection["record"] == {"hex": raw.hex()}
+    page = {"generation": 1, "offset": 0, "limit": 1}
+    assert query("binding-observation", page) == {
+        "generation": 1,
+        "offset": 0,
+        "total": 1,
+        "bindings": [[{"hex": key["schema_hex"]}, {"hex": key["identity_hex"]}]],
+    }
+    assert (
+        query("binding-observation", dict(page, limit=65), False) == "TRANSPORT_LIMIT"
+    )
+    assert (
+        query("commit-feed", {"generation": generation + 1}, False)
+        == "UNCOMMITTED_GENERATION"
+    )
+    assert query("commit-feed", {"generation": True}, False) == "MALFORMED_INTEGER"
+    assert (
+        query("persistent-object", dict(key, store=str(tmp_path)), False)
+        == "MALFORMED_QUERY"
+    )
+    assert query("projection-state", {"identity_hex": "00"}, False)
+    assert snapshot() == before
+    env["MNCS_STORE_READ_ROOT"] = ""
+    assert query("persistent-object", key, False) == "STORE_NOT_SELECTED"
+    env["MNCS_STORE_READ_ROOT"] = str(tmp_path / "absent")
+    assert query("persistent-object", key, False) == "STORE_NOT_INITIALIZED"
+    assert not (tmp_path / "absent").exists()

@@ -2,12 +2,23 @@
   "capabilities": [
     {
       "contract": "persistent-object",
+      "effects": [
+        "read"
+      ],
       "fingerprint_sources": [
         "src/store/application.mncs",
         "src/store/content.mncs",
         "src/store/generation.mncs",
-        "python/mncs_store/"
+        "python/mncs_store/",
+        "scripts/provider.py"
       ],
+      "invocation": {
+        "fixed_argv": [
+          "persistent-object"
+        ],
+        "kind": "python",
+        "path": "scripts/provider.py"
+      },
       "kind": "storage-contract",
       "stability": "experimental",
       "version": "1"
@@ -57,9 +68,21 @@
     },
     {
       "contract": "commit-feed",
-      "fingerprint_sources": [
-        "src/store/commit_feed.mncs"
+      "effects": [
+        "read"
       ],
+      "fingerprint_sources": [
+        "src/store/commit_feed.mncs",
+        "scripts/provider.py",
+        "python/mncs_store/"
+      ],
+      "invocation": {
+        "fixed_argv": [
+          "commit-feed"
+        ],
+        "kind": "python",
+        "path": "scripts/provider.py"
+      },
       "kind": "storage-contract",
       "stability": "experimental",
       "version": "1"
@@ -75,10 +98,22 @@
     },
     {
       "contract": "projection-state",
+      "effects": [
+        "read"
+      ],
       "fingerprint_sources": [
         "src/store/projection.mncs",
-        "tests/corpora/projection-corpus.json"
+        "tests/corpora/projection-corpus.json",
+        "scripts/provider.py",
+        "python/mncs_store/"
       ],
+      "invocation": {
+        "fixed_argv": [
+          "projection-state"
+        ],
+        "kind": "python",
+        "path": "scripts/provider.py"
+      },
       "kind": "storage-contract",
       "stability": "experimental",
       "version": "1"
@@ -342,8 +377,16 @@
       "fingerprint_sources": [
         "python/mncs_store/embedded.py",
         "tests/test_embedded_store.py",
-        "docs/consumer-contracts.md"
+        "docs/consumer-contracts.md",
+        "scripts/provider.py"
       ],
+      "invocation": {
+        "fixed_argv": [
+          "binding-observation"
+        ],
+        "kind": "python",
+        "path": "scripts/provider.py"
+      },
       "kind": "read-only-committed-binding-feed",
       "stability": "experimental",
       "version": "1"
@@ -378,6 +421,21 @@
       "scope": "import/migration only; native producers persist directly through persistent-object"
     },
     {
+      "contract": "mncs-language.compiler-runtime",
+      "envelope": {
+        "op": "exact",
+        "version": "1"
+      },
+      "evidence_refs": [
+        "scripts/provider.py",
+        "tests/test_provider.py",
+        "tests/test_toolchain_compatibility.py",
+        "tests/README.md"
+      ],
+      "required": true,
+      "scope": "CLI and embedding runtime used to compile and execute Store workloads"
+    },
+    {
       "contract": "mncs-stdlib.stdlib-source",
       "envelope": {
         "op": "any"
@@ -395,6 +453,6 @@
   "purpose": "Machine-native persistent storage for MNCS: typed objects, graphs, tensors, model state, provenance, versioned data, and zero-copy structures without reducing machine state to documents or tables.",
   "repository": "mncs-store",
   "schema_version": "mncs.project-view/1",
-  "source_identity": "sha256:7f42ccbce4c87b0ef7055afd2b15b00f40839acbd2b940446b2aaa1d7353f01e",
+  "source_identity": "sha256:2af0ad0923ae7cc6937bb45b586b87277850a71760a8f4ad63204396a8aa2502",
   "structure": {}
 }

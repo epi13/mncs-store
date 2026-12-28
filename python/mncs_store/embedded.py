@@ -3695,7 +3695,12 @@ class EmbeddedStore:
             exact_verified=exact_verified,
         )
 
-    def get_bound_object(self, domain_schema: bytes, domain_identity: bytes) -> StoredObject:
+    def get_bound_object(
+        self, domain_schema: bytes, domain_identity: bytes, *, max_payload_bytes: int | None = None
+    ) -> StoredObject:
+        """Verify one binding, optionally rejecting oversized payloads before reading their tree."""
+        if max_payload_bytes is not None and (type(max_payload_bytes) is not int or max_payload_bytes < 0):
+            raise StoreError(StoreResultCode.DENIED, "invalid payload bound")
         schema_b = bytes(domain_schema)
         identity_b = bytes(domain_identity)
         generation = self.current_generation
@@ -3724,6 +3729,8 @@ class EmbeddedStore:
             raise StoreIntegrityError("Store binding does not match generation entry")
         if binding_generation > generation:
             raise StoreIntegrityError("Store binding points into a future generation")
+        if max_payload_bytes is not None and entry.total_length > max_payload_bytes:
+            raise StoreError(StoreResultCode.DENIED, "Store object exceeds payload bound")
         return self._read_entry(entry, generation, verify_payload=True)
 
     def get_bound_objects(

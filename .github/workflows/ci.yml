@@ -79,6 +79,8 @@ jobs:
           tests/test_native_substrate.py
           tests/test_embedded_store.py
           tests/test_filesystem_compatibility.py
+          tests/test_provider.py
+          tests/test_projection_delta_feed.py
           -q -p no:cacheprovider
 
       - name: Run the full bounded Store suite
@@ -151,6 +153,10 @@ jobs:
             --library "$PWD/mncs-test/native" \
             --library "$PWD/mncs-platform/src" \
             --step-budget 16000000 --format json | python3 -c "import sys,json; d=json.load(sys.stdin); print(d['verdict'], d['summary']); assert d['verdict']=='PASS' and d['summary']['passed']==4 and d['summary']['failed']==0"
+          "$MNCS" test "$PWD/mncs-store/tests/native/embedded_views_tests.mncs" \
+            --library "$PWD/mncs-store/src" \
+            --library "$PWD/mncs-test/native" \
+            --step-budget 16000000 --format json | jq -e '.verdict == "PASS" and .summary.passed == 2 and .execution.fallback == false'
           set +e
           OUT=$("$MNCS" test "$PWD/mncs-store/src/store/identity.mncs" \
             --library "$PWD/mncs-store/src" \

@@ -1,0 +1,32 @@
+mncs 0.19;
+
+module store.tests.embedded_views;
+
+use mncs.test.assertions;
+use mncs.test.suite;
+use store.commit_feed.v1 as feed;
+use store.projection.v1 as pj;
+
+test commit_record_preserves_generation_and_counts() -> (result: TestResult) {
+    let root: [byte; 32] = [42; 32];
+    let raw: [byte; 56] = feed.encode_fields(4294967297, 2, 3, 4, root);
+    let ok: bool = feed.validate(raw) == 0 && feed.generation(raw) == 4294967297
+        && feed.objects(raw) == 2 && feed.relations(raw) == 3
+        && feed.provenance(raw) == 4 && feed.equal32(feed.root(raw), root)
+        && feed.validate(replace(raw, 0, 0)) != 0;
+    return from_assertion(equals_bool(true, ok, 41));
+}
+
+test projection_view_requires_matching_generation_and_verified_state() -> (result: TestResult) {
+    let id: [byte; 32] = [1; 32];
+    let ev: [byte; 32] = [2; 32];
+    let sup: [byte; 32] = [0; 32];
+    let current: [byte; 132] = pj.encode_fields(id, 2, 2, 1, 0, ev, sup);
+    let stale: [byte; 132] = pj.encode_fields(id, 2, 1, 1, 1, ev, sup);
+    let unknown: [byte; 132] = pj.encode_fields(id, 2, 2, 2, 2, ev, sup);
+    let ok: bool = pj.validate_exact(current) == 0 && pj.is_current(current)
+        && pj.validate_exact(stale) == 0 && !pj.is_current(stale)
+        && pj.validate_exact(unknown) == 0 && !pj.is_current(unknown)
+        && pj.validate_exact(replace(current, 0, 0)) != 0;
+    return from_assertion(equals_bool(true, ok, 42));
+}

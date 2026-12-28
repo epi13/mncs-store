@@ -17,8 +17,19 @@
           "src/store/application.mncs",
           "src/store/content.mncs",
           "src/store/generation.mncs",
-          "python/mncs_store/"
-        ]
+          "python/mncs_store/",
+          "scripts/provider.py"
+        ],
+        "effects": [
+          "read"
+        ],
+        "invocation": {
+          "kind": "python",
+          "path": "scripts/provider.py",
+          "fixed_argv": [
+            "persistent-object"
+          ]
+        }
       },
       {
         "contract": "scalable-content",
@@ -69,8 +80,20 @@
         "kind": "storage-contract",
         "stability": "experimental",
         "fingerprint_sources": [
-          "src/store/commit_feed.mncs"
-        ]
+          "src/store/commit_feed.mncs",
+          "scripts/provider.py",
+          "python/mncs_store/"
+        ],
+        "effects": [
+          "read"
+        ],
+        "invocation": {
+          "kind": "python",
+          "path": "scripts/provider.py",
+          "fixed_argv": [
+            "commit-feed"
+          ]
+        }
       },
       {
         "contract": "semantic-state",
@@ -88,8 +111,20 @@
         "stability": "experimental",
         "fingerprint_sources": [
           "src/store/projection.mncs",
-          "tests/corpora/projection-corpus.json"
-        ]
+          "tests/corpora/projection-corpus.json",
+          "scripts/provider.py",
+          "python/mncs_store/"
+        ],
+        "effects": [
+          "read"
+        ],
+        "invocation": {
+          "kind": "python",
+          "path": "scripts/provider.py",
+          "fixed_argv": [
+            "projection-state"
+          ]
+        }
       },
       {
         "contract": "publication-receipt",
@@ -353,8 +388,16 @@
         "fingerprint_sources": [
           "python/mncs_store/embedded.py",
           "tests/test_embedded_store.py",
-          "docs/consumer-contracts.md"
-        ]
+          "docs/consumer-contracts.md",
+          "scripts/provider.py"
+        ],
+        "invocation": {
+          "kind": "python",
+          "path": "scripts/provider.py",
+          "fixed_argv": [
+            "binding-observation"
+          ]
+        }
       }
     ],
     "consumes": [

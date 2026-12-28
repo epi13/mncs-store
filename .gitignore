@@ -17,3 +17,6 @@ __pycache__/
 *.pyc
 
 .pytest_cache/
+
+# Native run-app caches are generated relative to the application manifest.
+/apps/.mncs/cache/native-applications/

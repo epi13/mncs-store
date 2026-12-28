@@ -1,13 +1,14 @@
 {
   "name": "mncs-store-adaptive-development",
+  "working_checkout": "current",
   "workspace_scope": {
     "kind": "workspace",
-    "repositories": ["mncs-store", "mncs-language", "mncs-doc"]
+    "repositories": ["mncs-store", "mncs-language"]
   },
   "intent": {
     "goal": "develop and use the selected adaptive Store through provider-owned operations",
     "repositories": ["mncs-store"],
-    "protected_repositories": ["mncs-language", "mncs-doc"],
+    "protected_repositories": ["mncs-language"],
     "constraints": ["preserve foreign work; acquire a worktree claim before Store writes"]
   },
   "required_capabilities": [

@@ -8,6 +8,7 @@ import base64
 import hashlib
 import json
 import os
+import shutil
 import sys
 import uuid
 from dataclasses import asdict, is_dataclass
@@ -292,9 +293,112 @@ def operate(operation, request, session):
         }
 
 
+# These descriptors bind the operation itself. The caller supplies only
+# inline data. The operator, never the query, selects one trusted Store.
+EMBEDDED_QUERIES = {
+    "persistent-object": {"schema_hex", "identity_hex"},
+    "commit-feed": {"generation"},
+    "projection-state": {"identity_hex"},
+    "binding-observation": {"generation", "offset", "limit"},
+}
+
+
+def embedded_selection(args):
+    selected = os.environ.get("MNCS_STORE_READ_ROOT")
+    if not selected:
+        raise RequestError(
+            "STORE_NOT_SELECTED", "operator must select MNCS_STORE_READ_ROOT"
+        )
+    root = absolute(selected)
+    if not (root / "meta").is_file():
+        raise RequestError("STORE_NOT_INITIALIZED", "select an existing Store")
+    if args.request or args.artifact_dir or args.query is None:
+        raise RequestError("QUERY_REQUIRED", "provide only --query with inline JSON")
+    if len(args.query.encode()) > MAX_REQUEST:
+        raise RequestError("TRANSPORT_LIMIT", "query exceeds transport bound")
+    query = json.loads(args.query)
+    if not isinstance(query, dict) or set(query) != EMBEDDED_QUERIES[args.operation]:
+        raise RequestError("MALFORMED_QUERY", "unexpected or missing query fields")
+    # Use a paired compiler and embed even when the consuming session
+    # selects only Store. Never take a toolchain path from the request.
+    binary = shutil.which("mncs-gen10")
+    if not binary:
+        raise RequestError(
+            "SELECTED_TOOLCHAIN_UNAVAILABLE", "mncs-gen10 is unavailable"
+        )
+    cli = Path(binary).resolve(strict=True)
+    os.environ.update(
+        MNCS_STORE_ROOT=str(ROOT),
+        MNCS_LANGUAGE_ROOT=str(cli.parent.parent.parent),
+        MNCS_BIN=str(cli),
+        MNCS_EMBED_LIB=str(cli.with_name("libmncs_embed.so")),
+    )
+    return root, query
+
+
+def embedded_read(operation, root, query, session):
+    with EmbeddedStore(root, session=session, read_only=True) as store:
+        head = store.current_generation
+        if operation in ("persistent-object", "projection-state"):
+            projection = operation == "projection-state"
+            schema = (
+                b"mncs.store.projection/1"
+                if projection
+                else bytes.fromhex(query["schema_hex"])
+            )
+            item = store.get_bound_object(
+                schema,
+                bytes.fromhex(query["identity_hex"]),
+                max_payload_bytes=132 if projection else 16384,
+            )
+            if projection:
+                session.validate_projection(item.payload)
+                result = {
+                    "generation": item.generation,
+                    "record": item.payload,
+                    "current": session.projection_is_current(item.payload),
+                }
+            else:
+                result = item
+        else:
+            generation = integer(query["generation"])
+            if generation > head:
+                raise RequestError(
+                    "UNCOMMITTED_GENERATION", "generation exceeds Store head"
+                )
+            if operation == "commit-feed":
+                result = {
+                    "generation": generation,
+                    "feed": store.commit_feed(generation),
+                }
+            elif operation == "binding-observation":
+                offset = integer(query["offset"])
+                limit = integer(query["limit"])
+                if not 1 <= limit <= 64:
+                    raise RequestError("TRANSPORT_LIMIT", "limit must be in [1, 64]")
+                bindings = store.domain_bindings_at(generation)
+                if offset > len(bindings):
+                    raise RequestError(
+                        "INVALID_OFFSET", "offset exceeds generation size"
+                    )
+                result = {
+                    "generation": generation,
+                    "offset": offset,
+                    "total": len(bindings),
+                    "bindings": bindings[offset : offset + limit],
+                }
+            else:
+                raise RequestError("MALFORMED_QUERY", "unknown embedded operation")
+        value = project(result)
+        if len(json.dumps(value)) > 48 * 1024:
+            raise RequestError("TRANSPORT_LIMIT", "result exceeds transport bound")
+        return value
+
+
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("operation", choices=OPERATIONS)
+    parser.add_argument("operation", choices=(*OPERATIONS, *EMBEDDED_QUERIES))
+    parser.add_argument("--query")
     parser.add_argument("--request")
     parser.add_argument(
         "--artifact-dir",
@@ -306,6 +410,13 @@ def main():
         "operation": args.operation,
     }
     try:
+        embedded = args.operation in EMBEDDED_QUERIES
+        if embedded:
+            read_root, query = embedded_selection(args)
+        elif args.query is not None:
+            raise RequestError(
+                "MALFORMED_QUERY", "adaptive operations require --request"
+            )
         selected = selected_runtime()
         if args.artifact_dir:
             os.environ["MNCS_STORE_OUTPUT_DIR"] = str(absolute(args.artifact_dir))
@@ -368,7 +479,12 @@ def main():
             )
         else:
             with StoreSession() as session:
-                if args.operation == "status":
+                if embedded:
+                    response.update(
+                        status="ok",
+                        result=embedded_read(args.operation, read_root, query, session),
+                    )
+                elif args.operation == "status":
                     intent = session.default_intent()
                     session.validate_intent(intent)
                     response.update(
@@ -411,6 +527,7 @@ def main():
     except (
         StoreError,
         RequestError,
+        RecursionError,
         ValueError,
         TypeError,
         KeyError,

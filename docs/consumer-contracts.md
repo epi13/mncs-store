@@ -80,3 +80,34 @@ A read-only Store handle neither recovers nor publishes. Environment uses this
 existing boundary for warm reads, then opens a writable handle over the same
 admitted native session when effects are needed. Writable recovery, object
 verification and CAS remain mandatory at that mutation boundary.
+
+## Read-only embedded views
+
+On POSIX the four read descriptors use the existing provider transport.
+An operator authorizes **one trusted, initialized Store directory** by setting
+`MNCS_STORE_READ_ROOT` to its absolute path for the provider process.
+Leave it unset by default. Any caller granted these views can inspect records
+within that Store, so use a dedicated export or fixture when the consumer may
+see only a subset. Do not forward this variable to unrelated sessions.
+The operator also supplies a trusted PATH with `mncs-gen10` resolving to
+the selected Language build and its adjacent `libmncs_embed.so`.
+
+Each manifest descriptor fixes the operation. Supply only `--query` followed
+by a UTF-8 JSON object of at most 65,536 bytes. Neither arbitrary file
+inputs nor output paths are accepted. A successful response carries the
+existing `mncs.store.provider-result/1` envelope and execution metrics.
+Byte strings in the result are objects with a single `hex` field. Errors
+exit 2 without a result. The adapter opens Store read-only without recovery,
+requires committed generations, and limits each JSON result to 48 KiB.
+
+| Operation | Example query | Result |
+|---|---|---|
+| `persistent-object` | `{"schema_hex":"64656d6f","identity_hex":"6f6e65"}` | Verified current bound object including payload, capped at 16 KiB before tree reads |
+| `commit-feed` | `{"generation":2}` | Native 56-byte MC v1 record for that committed generation |
+| `projection-state` | `{"identity_hex":"706a3a373037303730373037303730373037303730373037303730373037303730373037303730373037303730373037303730373037303730373037303730373037303a67323a6f31"}` | Validated 132-byte PJ v1 record and native current verdict. Supply the hex-encoded domain identity returned for the projection binding |
+| `binding-observation` | `{"generation":2,"offset":0,"limit":16}` | Ordered pairs of schema and identity with total count, from one generation. Limit ranges from 1 to 64 |
+
+Keep the generation fixed while paging. Binding observations verify metadata
+only. Read the object before trusting its payload. Use the embedded API for
+writes, large objects or retained sessions. Substrate availability alone
+does not authorize Store access or demonstrate a working compiler pair.
