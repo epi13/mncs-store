@@ -161,7 +161,21 @@
           "toolchain_env": "MNCS_BIN",
           "fixed_argv": [
             "describe"
-          ]
+          ],
+          "toolchains": {
+            "MNCS_STORE_ROOT": {
+              "repository": "mncs-store",
+              "path": "."
+            },
+            "MNCS_LANGUAGE_ROOT": {
+              "repository": "mncs-language",
+              "path": "."
+            },
+            "MNCS_EMBED_LIB": {
+              "repository": "mncs-language",
+              "path": "target/release/libmncs_embed.so"
+            }
+          }
         },
         "effects": [
           "read"
@@ -185,7 +199,21 @@
           "toolchain_env": "MNCS_BIN",
           "fixed_argv": [
             "status"
-          ]
+          ],
+          "toolchains": {
+            "MNCS_STORE_ROOT": {
+              "repository": "mncs-store",
+              "path": "."
+            },
+            "MNCS_LANGUAGE_ROOT": {
+              "repository": "mncs-language",
+              "path": "."
+            },
+            "MNCS_EMBED_LIB": {
+              "repository": "mncs-language",
+              "path": "target/release/libmncs_embed.so"
+            }
+          }
         }
       },
       {
@@ -206,7 +234,21 @@
           "toolchain_env": "MNCS_BIN",
           "fixed_argv": [
             "admit"
-          ]
+          ],
+          "toolchains": {
+            "MNCS_STORE_ROOT": {
+              "repository": "mncs-store",
+              "path": "."
+            },
+            "MNCS_LANGUAGE_ROOT": {
+              "repository": "mncs-language",
+              "path": "."
+            },
+            "MNCS_EMBED_LIB": {
+              "repository": "mncs-language",
+              "path": "target/release/libmncs_embed.so"
+            }
+          }
         }
       },
       {
@@ -227,7 +269,21 @@
           "toolchain_env": "MNCS_BIN",
           "fixed_argv": [
             "inspect-envelope"
-          ]
+          ],
+          "toolchains": {
+            "MNCS_STORE_ROOT": {
+              "repository": "mncs-store",
+              "path": "."
+            },
+            "MNCS_LANGUAGE_ROOT": {
+              "repository": "mncs-language",
+              "path": "."
+            },
+            "MNCS_EMBED_LIB": {
+              "repository": "mncs-language",
+              "path": "target/release/libmncs_embed.so"
+            }
+          }
         }
       },
       {
@@ -248,7 +304,21 @@
           "toolchain_env": "MNCS_BIN",
           "fixed_argv": [
             "list-representations"
-          ]
+          ],
+          "toolchains": {
+            "MNCS_STORE_ROOT": {
+              "repository": "mncs-store",
+              "path": "."
+            },
+            "MNCS_LANGUAGE_ROOT": {
+              "repository": "mncs-language",
+              "path": "."
+            },
+            "MNCS_EMBED_LIB": {
+              "repository": "mncs-language",
+              "path": "target/release/libmncs_embed.so"
+            }
+          }
         }
       },
       {
@@ -269,7 +339,21 @@
           "toolchain_env": "MNCS_BIN",
           "fixed_argv": [
             "select"
-          ]
+          ],
+          "toolchains": {
+            "MNCS_STORE_ROOT": {
+              "repository": "mncs-store",
+              "path": "."
+            },
+            "MNCS_LANGUAGE_ROOT": {
+              "repository": "mncs-language",
+              "path": "."
+            },
+            "MNCS_EMBED_LIB": {
+              "repository": "mncs-language",
+              "path": "target/release/libmncs_embed.so"
+            }
+          }
         }
       },
       {
@@ -290,7 +374,21 @@
           "toolchain_env": "MNCS_BIN",
           "fixed_argv": [
             "materialize"
-          ]
+          ],
+          "toolchains": {
+            "MNCS_STORE_ROOT": {
+              "repository": "mncs-store",
+              "path": "."
+            },
+            "MNCS_LANGUAGE_ROOT": {
+              "repository": "mncs-language",
+              "path": "."
+            },
+            "MNCS_EMBED_LIB": {
+              "repository": "mncs-language",
+              "path": "target/release/libmncs_embed.so"
+            }
+          }
         }
       },
       {
@@ -311,7 +409,21 @@
           "toolchain_env": "MNCS_BIN",
           "fixed_argv": [
             "materialize-plan"
-          ]
+          ],
+          "toolchains": {
+            "MNCS_STORE_ROOT": {
+              "repository": "mncs-store",
+              "path": "."
+            },
+            "MNCS_LANGUAGE_ROOT": {
+              "repository": "mncs-language",
+              "path": "."
+            },
+            "MNCS_EMBED_LIB": {
+              "repository": "mncs-language",
+              "path": "target/release/libmncs_embed.so"
+            }
+          }
         }
       },
       {
@@ -332,7 +444,21 @@
           "toolchain_env": "MNCS_BIN",
           "fixed_argv": [
             "read-blocks"
-          ]
+          ],
+          "toolchains": {
+            "MNCS_STORE_ROOT": {
+              "repository": "mncs-store",
+              "path": "."
+            },
+            "MNCS_LANGUAGE_ROOT": {
+              "repository": "mncs-language",
+              "path": "."
+            },
+            "MNCS_EMBED_LIB": {
+              "repository": "mncs-language",
+              "path": "target/release/libmncs_embed.so"
+            }
+          }
         }
       },
       {
@@ -353,7 +479,21 @@
           "toolchain_env": "MNCS_BIN",
           "fixed_argv": [
             "read-synopsis"
-          ]
+          ],
+          "toolchains": {
+            "MNCS_STORE_ROOT": {
+              "repository": "mncs-store",
+              "path": "."
+            },
+            "MNCS_LANGUAGE_ROOT": {
+              "repository": "mncs-language",
+              "path": "."
+            },
+            "MNCS_EMBED_LIB": {
+              "repository": "mncs-language",
+              "path": "target/release/libmncs_embed.so"
+            }
+          }
         }
       },
       {
@@ -374,7 +514,21 @@
           "toolchain_env": "MNCS_BIN",
           "fixed_argv": [
             "add-representation"
-          ]
+          ],
+          "toolchains": {
+            "MNCS_STORE_ROOT": {
+              "repository": "mncs-store",
+              "path": "."
+            },
+            "MNCS_LANGUAGE_ROOT": {
+              "repository": "mncs-language",
+              "path": "."
+            },
+            "MNCS_EMBED_LIB": {
+              "repository": "mncs-language",
+              "path": "target/release/libmncs_embed.so"
+            }
+          }
         }
       },
       {
@@ -484,6 +638,20 @@
             "MNCS_STORE_ARTIFACT": "",
             "PYTHONPATH": "python",
             "MNCS_STORE_PYTHON": "python"
+          },
+          "toolchains": {
+            "MNCS_STORE_ROOT": {
+              "repository": "mncs-store",
+              "path": "."
+            },
+            "MNCS_LANGUAGE_ROOT": {
+              "repository": "mncs-language",
+              "path": "."
+            },
+            "MNCS_EMBED_LIB": {
+              "repository": "mncs-language",
+              "path": "target/release/libmncs_embed.so"
+            }
           }
         }
       },
@@ -512,7 +680,21 @@
             "repository": "mncs-language",
             "path": "target/release/mncs"
           },
-          "toolchain_env": "MNCS_BIN"
+          "toolchain_env": "MNCS_BIN",
+          "toolchains": {
+            "MNCS_STORE_ROOT": {
+              "repository": "mncs-store",
+              "path": "."
+            },
+            "MNCS_LANGUAGE_ROOT": {
+              "repository": "mncs-language",
+              "path": "."
+            },
+            "MNCS_EMBED_LIB": {
+              "repository": "mncs-language",
+              "path": "target/release/libmncs_embed.so"
+            }
+          }
         }
       },
       {
@@ -540,7 +722,21 @@
             "repository": "mncs-language",
             "path": "target/release/mncs"
           },
-          "toolchain_env": "MNCS_BIN"
+          "toolchain_env": "MNCS_BIN",
+          "toolchains": {
+            "MNCS_STORE_ROOT": {
+              "repository": "mncs-store",
+              "path": "."
+            },
+            "MNCS_LANGUAGE_ROOT": {
+              "repository": "mncs-language",
+              "path": "."
+            },
+            "MNCS_EMBED_LIB": {
+              "repository": "mncs-language",
+              "path": "target/release/libmncs_embed.so"
+            }
+          }
         }
       },
       {
@@ -568,7 +764,21 @@
             "repository": "mncs-language",
             "path": "target/release/mncs"
           },
-          "toolchain_env": "MNCS_BIN"
+          "toolchain_env": "MNCS_BIN",
+          "toolchains": {
+            "MNCS_STORE_ROOT": {
+              "repository": "mncs-store",
+              "path": "."
+            },
+            "MNCS_LANGUAGE_ROOT": {
+              "repository": "mncs-language",
+              "path": "."
+            },
+            "MNCS_EMBED_LIB": {
+              "repository": "mncs-language",
+              "path": "target/release/libmncs_embed.so"
+            }
+          }
         }
       },
       {
@@ -596,7 +806,21 @@
             "repository": "mncs-language",
             "path": "target/release/mncs"
           },
-          "toolchain_env": "MNCS_BIN"
+          "toolchain_env": "MNCS_BIN",
+          "toolchains": {
+            "MNCS_STORE_ROOT": {
+              "repository": "mncs-store",
+              "path": "."
+            },
+            "MNCS_LANGUAGE_ROOT": {
+              "repository": "mncs-language",
+              "path": "."
+            },
+            "MNCS_EMBED_LIB": {
+              "repository": "mncs-language",
+              "path": "target/release/libmncs_embed.so"
+            }
+          }
         }
       }
     ]

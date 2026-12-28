@@ -46,6 +46,16 @@ def invoke(operation, request=None, extra=None, env=None):
     return result, json.loads(result.stdout) if result.stdout else None
 
 
+SELECTED_PAIR = {
+    "MNCS_STORE_ROOT": {"repository": "mncs-store", "path": "."},
+    "MNCS_LANGUAGE_ROOT": {"repository": "mncs-language", "path": "."},
+    "MNCS_EMBED_LIB": {
+        "repository": "mncs-language",
+        "path": "target/release/libmncs_embed.so",
+    },
+}
+
+
 def test_manifest_operations_have_owned_entrypoints_effects_and_selected_toolchains():
     manifest = json.loads((ROOT / ".mncs/project.json").read_text())
     entries = {entry["contract"]: entry for entry in manifest["contracts"]["provides"]}
@@ -62,6 +72,7 @@ def test_manifest_operations_have_owned_entrypoints_effects_and_selected_toolcha
         assert entry["invocation"]["fixed_argv"] == [operation]
         assert entry["invocation"]["path"] == "scripts/provider.py"
         assert entry["invocation"]["toolchain"]["repository"] == "mncs-language"
+        assert entry["invocation"]["toolchains"] == SELECTED_PAIR
 
 
 def test_manifest_tests_select_runtime_and_suppress_ambient_store_artifact():
@@ -73,6 +84,7 @@ def test_manifest_tests_select_runtime_and_suppress_ambient_store_artifact():
             "path": "target/release/mncs",
         }
         assert command["toolchain_env"] == "MNCS_BIN"
+        assert command["toolchains"] == SELECTED_PAIR
         assert command["environment"]["MNCS_STORE_ARTIFACT"] == ""
 
 

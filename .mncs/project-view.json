@@ -153,7 +153,21 @@
           "path": "target/release/mncs",
           "repository": "mncs-language"
         },
-        "toolchain_env": "MNCS_BIN"
+        "toolchain_env": "MNCS_BIN",
+        "toolchains": {
+          "MNCS_EMBED_LIB": {
+            "path": "target/release/libmncs_embed.so",
+            "repository": "mncs-language"
+          },
+          "MNCS_LANGUAGE_ROOT": {
+            "path": ".",
+            "repository": "mncs-language"
+          },
+          "MNCS_STORE_ROOT": {
+            "path": ".",
+            "repository": "mncs-store"
+          }
+        }
       },
       "kind": "storage-contract",
       "stability": "experimental",
@@ -174,7 +188,21 @@
           "path": "target/release/mncs",
           "repository": "mncs-language"
         },
-        "toolchain_env": "MNCS_BIN"
+        "toolchain_env": "MNCS_BIN",
+        "toolchains": {
+          "MNCS_EMBED_LIB": {
+            "path": "target/release/libmncs_embed.so",
+            "repository": "mncs-language"
+          },
+          "MNCS_LANGUAGE_ROOT": {
+            "path": ".",
+            "repository": "mncs-language"
+          },
+          "MNCS_STORE_ROOT": {
+            "path": ".",
+            "repository": "mncs-store"
+          }
+        }
       },
       "kind": "storage-operation",
       "stability": "experimental",
@@ -195,7 +223,21 @@
           "path": "target/release/mncs",
           "repository": "mncs-language"
         },
-        "toolchain_env": "MNCS_BIN"
+        "toolchain_env": "MNCS_BIN",
+        "toolchains": {
+          "MNCS_EMBED_LIB": {
+            "path": "target/release/libmncs_embed.so",
+            "repository": "mncs-language"
+          },
+          "MNCS_LANGUAGE_ROOT": {
+            "path": ".",
+            "repository": "mncs-language"
+          },
+          "MNCS_STORE_ROOT": {
+            "path": ".",
+            "repository": "mncs-store"
+          }
+        }
       },
       "kind": "storage-operation",
       "stability": "experimental",
@@ -216,7 +258,21 @@
           "path": "target/release/mncs",
           "repository": "mncs-language"
         },
-        "toolchain_env": "MNCS_BIN"
+        "toolchain_env": "MNCS_BIN",
+        "toolchains": {
+          "MNCS_EMBED_LIB": {
+            "path": "target/release/libmncs_embed.so",
+            "repository": "mncs-language"
+          },
+          "MNCS_LANGUAGE_ROOT": {
+            "path": ".",
+            "repository": "mncs-language"
+          },
+          "MNCS_STORE_ROOT": {
+            "path": ".",
+            "repository": "mncs-store"
+          }
+        }
       },
       "kind": "storage-operation",
       "stability": "experimental",
@@ -237,7 +293,21 @@
           "path": "target/release/mncs",
           "repository": "mncs-language"
         },
-        "toolchain_env": "MNCS_BIN"
+        "toolchain_env": "MNCS_BIN",
+        "toolchains": {
+          "MNCS_EMBED_LIB": {
+            "path": "target/release/libmncs_embed.so",
+            "repository": "mncs-language"
+          },
+          "MNCS_LANGUAGE_ROOT": {
+            "path": ".",
+            "repository": "mncs-language"
+          },
+          "MNCS_STORE_ROOT": {
+            "path": ".",
+            "repository": "mncs-store"
+          }
+        }
       },
       "kind": "storage-operation",
       "stability": "experimental",
@@ -258,7 +328,21 @@
           "path": "target/release/mncs",
           "repository": "mncs-language"
         },
-        "toolchain_env": "MNCS_BIN"
+        "toolchain_env": "MNCS_BIN",
+        "toolchains": {
+          "MNCS_EMBED_LIB": {
+            "path": "target/release/libmncs_embed.so",
+            "repository": "mncs-language"
+          },
+          "MNCS_LANGUAGE_ROOT": {
+            "path": ".",
+            "repository": "mncs-language"
+          },
+          "MNCS_STORE_ROOT": {
+            "path": ".",
+            "repository": "mncs-store"
+          }
+        }
       },
       "kind": "storage-operation",
       "stability": "experimental",
@@ -279,7 +363,21 @@
           "path": "target/release/mncs",
           "repository": "mncs-language"
         },
-        "toolchain_env": "MNCS_BIN"
+        "toolchain_env": "MNCS_BIN",
+        "toolchains": {
+          "MNCS_EMBED_LIB": {
+            "path": "target/release/libmncs_embed.so",
+            "repository": "mncs-language"
+          },
+          "MNCS_LANGUAGE_ROOT": {
+            "path": ".",
+            "repository": "mncs-language"
+          },
+          "MNCS_STORE_ROOT": {
+            "path": ".",
+            "repository": "mncs-store"
+          }
+        }
       },
       "kind": "storage-operation",
       "stability": "experimental",
@@ -300,7 +398,21 @@
           "path": "target/release/mncs",
           "repository": "mncs-language"
         },
-        "toolchain_env": "MNCS_BIN"
+        "toolchain_env": "MNCS_BIN",
+        "toolchains": {
+          "MNCS_EMBED_LIB": {
+            "path": "target/release/libmncs_embed.so",
+            "repository": "mncs-language"
+          },
+          "MNCS_LANGUAGE_ROOT": {
+            "path": ".",
+            "repository": "mncs-language"
+          },
+          "MNCS_STORE_ROOT": {
+            "path": ".",
+            "repository": "mncs-store"
+          }
+        }
       },
       "kind": "storage-operation",
       "stability": "experimental",
@@ -321,7 +433,21 @@
           "path": "target/release/mncs",
           "repository": "mncs-language"
         },
-        "toolchain_env": "MNCS_BIN"
+        "toolchain_env": "MNCS_BIN",
+        "toolchains": {
+          "MNCS_EMBED_LIB": {
+            "path": "target/release/libmncs_embed.so",
+            "repository": "mncs-language"
+          },
+          "MNCS_LANGUAGE_ROOT": {
+            "path": ".",
+            "repository": "mncs-language"
+          },
+          "MNCS_STORE_ROOT": {
+            "path": ".",
+            "repository": "mncs-store"
+          }
+        }
       },
       "kind": "storage-operation",
       "stability": "experimental",
@@ -342,7 +468,21 @@
           "path": "target/release/mncs",
           "repository": "mncs-language"
         },
-        "toolchain_env": "MNCS_BIN"
+        "toolchain_env": "MNCS_BIN",
+        "toolchains": {
+          "MNCS_EMBED_LIB": {
+            "path": "target/release/libmncs_embed.so",
+            "repository": "mncs-language"
+          },
+          "MNCS_LANGUAGE_ROOT": {
+            "path": ".",
+            "repository": "mncs-language"
+          },
+          "MNCS_STORE_ROOT": {
+            "path": ".",
+            "repository": "mncs-store"
+          }
+        }
       },
       "kind": "storage-operation",
       "stability": "experimental",
@@ -363,7 +503,21 @@
           "path": "target/release/mncs",
           "repository": "mncs-language"
         },
-        "toolchain_env": "MNCS_BIN"
+        "toolchain_env": "MNCS_BIN",
+        "toolchains": {
+          "MNCS_EMBED_LIB": {
+            "path": "target/release/libmncs_embed.so",
+            "repository": "mncs-language"
+          },
+          "MNCS_LANGUAGE_ROOT": {
+            "path": ".",
+            "repository": "mncs-language"
+          },
+          "MNCS_STORE_ROOT": {
+            "path": ".",
+            "repository": "mncs-store"
+          }
+        }
       },
       "kind": "storage-operation",
       "stability": "experimental",
@@ -453,6 +607,6 @@
   "purpose": "Machine-native persistent storage for MNCS: typed objects, graphs, tensors, model state, provenance, versioned data, and zero-copy structures without reducing machine state to documents or tables.",
   "repository": "mncs-store",
   "schema_version": "mncs.project-view/1",
-  "source_identity": "sha256:2af0ad0923ae7cc6937bb45b586b87277850a71760a8f4ad63204396a8aa2502",
+  "source_identity": "sha256:350305f51024bc81334e6b9f7db96f1c71d5b02002f515e087a6ac9765bf74fe",
   "structure": {}
 }
