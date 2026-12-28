@@ -1,0 +1,13 @@
+{
+  "schema_version": "mncs.native-application/1",
+  "application_identity": "mncs-store.native-cli",
+  "source": "../programs/mncs_store_cli.mncs",
+  "module": "store.app.cli.v1",
+  "entry_function": "main",
+  "profile": "0.19",
+  "libraries": [],
+  "environment_keys": [],
+  "required_capabilities": [
+    "fs_root"
+  ]
+}

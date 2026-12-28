@@ -1,0 +1,83 @@
+mncs 0.19;
+
+module store.tests.native_v1;
+
+use mncs.test.assertions;
+use mncs.test.suite;
+use mncs.std.byte_writer.v1 as bw;
+use store.identity.v1 as id;
+use store.projection.v1 as proj;
+use store.recovery.v1 as rec;
+use store.publication.v1 as pub;
+use store.native_engine.v1 as eng;
+
+test identity_roundtrip_and_logical_separation() -> (result: TestResult) {
+    let a: [byte; 12] = id.object_encode(1, 1);
+    let b: [byte; 12] = id.object_encode(1, 2);
+    let c: [byte; 12] = id.object_encode(2, 1);
+    let ok: bool = id.object_roundtrip(1, 42)
+        && id.object_roundtrip(7, 999999)
+        && id.object_equal(a, a)
+        && !id.object_equal(a, b)
+        && !id.object_equal(a, c);
+    return from_assertion(equals_bool(true, ok, 1));
+}
+
+test projection_pj_v1_roundtrip_and_reject_invalid() -> (result: TestResult) {
+    let pid: [byte; 32] = [1; 32];
+    let ev: [byte; 32] = [2; 32];
+    let sup: [byte; 32] = [0; 32];
+    let bytes: [byte; 132] = proj.encode_fields(pid, 5, 5, 1, 0, ev, sup);
+    let stale: [byte; 132] = proj.encode_fields(pid, 5, 4, 1, 1, ev, sup);
+    let bad_zero: [byte; 132] = proj.encode_fields([0; 32], 5, 5, 1, 0, ev, sup);
+    let bad_verif: [byte; 132] = proj.encode_fields(pid, 5, 5, 3, 0, ev, sup);
+    let ok: bool = proj.validate_exact(bytes) == 0
+        && proj.is_current(bytes)
+        && proj.canonical_generation(bytes) == 5
+        && proj.observed_generation(bytes) == 5
+        && proj.validate_exact(stale) == 0
+        && !proj.is_current(stale)
+        && proj.validate_exact(bad_zero) == 5
+        && proj.validate_exact(bad_verif) == 6;
+    return from_assertion(equals_bool(true, ok, 2));
+}
+
+test recovery_and_publication_invariants() -> (result: TestResult) {
+    let ok: bool = rec.classify_store(true, true, true) == 0
+        && rec.classify_store(false, true, true) == 1
+        && rec.classify_store(true, false, true) == 2
+        && rec.classify_store(true, true, false) == 3
+        && rec.recover_decide(true, 0) == 1
+        && rec.recover_decide(true, 1) == 0
+        && rec.recover_decide(true, 2) == 0
+        && rec.recover_decide(true, 3) == 0
+        && rec.recover_decide(false, 1) == 2
+        && pub.publication_admit(true, true, true, true) == 0
+        && pub.publication_admit(true, true, false, true) != 0;
+    return from_assertion(equals_bool(true, ok, 3));
+}
+
+test native_head_and_generation_codec_integrity() -> (result: TestResult) {
+    let h: [byte; 32] = [9; 32];
+    let tbl0: eng.BindingTable = eng.empty_table();
+    let tbl1: eng.BindingTable = eng.upsert_binding(tbl0, id.object_encode(1, 10), h, 64);
+    let tbl2: eng.BindingTable = eng.upsert_binding(tbl1, id.object_encode(1, 11), h, 64);
+    let gbytes: [byte; up_to 1024] = eng.encode_gen_full(3, tbl2);
+    let gdec: eng.GenRecord = eng.decode_gen_full(gbytes);
+    let w0: bw.ByteWriter = bw.append(bw.open(), gbytes[0..25]);
+    let w1: bw.ByteWriter = bw.put(w0, 255);
+    let w2: bw.ByteWriter = bw.append(w1, gbytes[26..gbytes.len]);
+    let corrupted: [byte; up_to 1024] = bw.finish(w2);
+    let gbad: eng.GenRecord = eng.decode_gen_full(corrupted);
+    let hbytes: [byte; up_to 1024] = eng.encode_head(3, 2, gdec.gen_hash);
+    let hdec: eng.HeadRecord = eng.decode_head(hbytes);
+    let ok: bool = tbl2.count == 2
+        && gdec.valid
+        && gdec.generation == 3
+        && gdec.bindings.count == 2
+        && !gbad.valid
+        && hdec.valid
+        && hdec.generation == 3
+        && hdec.binding_count == 2;
+    return from_assertion(equals_bool(true, ok, 4));
+}

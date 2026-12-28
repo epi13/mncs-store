@@ -84,3 +84,109 @@ jobs:
       - name: Run the full bounded Store suite
         if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
         run: timeout -s INT -k 10s 900s python -m pytest tests -q --durations=12 -p no:cacheprovider
+
+  native-gen10:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout mncs-store
+        uses: actions/checkout@v4
+        with:
+          path: mncs-store
+
+      - name: Checkout mncs-language (pinned Rust CLI revision)
+        uses: actions/checkout@v4
+        with:
+          repository: epi13/mncs-language
+          ref: f06513c35583ab74258b360ca4a903d9b487f14f
+          path: mncs-language
+          persist-credentials: false
+
+      - name: Checkout mncs-stdlib
+        uses: actions/checkout@v4
+        with:
+          repository: epi13/mncs-stdlib
+          ref: 90eaa0c5a94355ab7f3ecaf46c0f93c79d62e4b0
+          path: mncs-stdlib
+          persist-credentials: false
+
+      - name: Checkout mncs-test
+        uses: actions/checkout@v4
+        with:
+          repository: epi13/mncs-test
+          ref: 312bb983067d60b160424fe5397e9a53b917dad5
+          path: mncs-test
+          persist-credentials: false
+
+      - name: Checkout mncs-platform
+        uses: actions/checkout@v4
+        with:
+          repository: epi13/mncs-platform
+          ref: 13425a6dbfd361b92ba5eeb639122d753870c476
+          path: mncs-platform
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo build
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            mncs-language/target
+          key: ${{ runner.os }}-mncs-cli-f06513c35583
+
+      - name: Build mncs CLI
+        working-directory: mncs-language
+        run: cargo build --release -p mncs-cli
+
+      - name: Run Gen-10 native Store test suite and empty-selection fail-closed check
+        run: |
+          set -euo pipefail
+          MNCS="$PWD/mncs-language/target/release/mncs"
+          "$MNCS" test "$PWD/mncs-store/tests/native/store_native_tests.mncs" \
+            --library "$PWD/mncs-store/src" \
+            --library "$PWD/mncs-stdlib/library" \
+            --library "$PWD/mncs-test/native" \
+            --library "$PWD/mncs-platform/src" \
+            --step-budget 16000000 --format json | python3 -c "import sys,json; d=json.load(sys.stdin); print(d['verdict'], d['summary']); assert d['verdict']=='PASS' and d['summary']['passed']==4 and d['summary']['failed']==0"
+          set +e
+          OUT=$("$MNCS" test "$PWD/mncs-store/src/store/identity.mncs" \
+            --library "$PWD/mncs-store/src" \
+            --library "$PWD/mncs-stdlib/library" \
+            --library "$PWD/mncs-test/native" \
+            --format json)
+          RC=$?
+          set -e
+          test "$RC" -eq 2
+          echo "$OUT" | python3 -c "import sys,json; d=json.load(sys.stdin); assert d['classification']=='invalid_invocation'"
+
+      - name: Verify live on-disk Gen-10 native Store CLI (durability, recovery, pin/reclaim, PJ v1, corruption)
+        run: |
+          python3 - <<'PY'
+          import json, os, shutil, subprocess, tempfile
+          MNCS = os.path.abspath("mncs-language/target/release/mncs")
+          STORE = os.path.abspath("mncs-store")
+          STDLIB = os.path.abspath("mncs-stdlib/library")
+          PLAT = os.path.abspath("mncs-platform/src")
+          APP = os.path.join(STORE, "apps/mncs-store-native.json")
+          d = tempfile.mkdtemp()
+          def run(args, inp=b""):
+              return subprocess.run([MNCS, "run-app", APP, "--library", os.path.join(STORE, "src"), "--library", STDLIB, "--library", PLAT, "--grant-fs", f"fs_root={d}", "--step-budget", "32000000", "--"] + args, input=inp, capture_output=True)
+          try:
+              assert json.loads(run(["put", "1", "1"], b"v1").stdout)["generation"] == 1
+              assert run(["get", "1", "1"]).stdout == b"v1"
+              assert json.loads(run(["put", "1", "2"], b"v1").stdout)["reused_chunk"] is True
+              assert json.loads(run(["pin", "1"]).stdout)["ok"] is True
+              assert json.loads(run(["put", "1", "1"], b"v2").stdout)["generation"] == 3
+              open(os.path.join(d, "tmp_head.tmp"), "wb").write(b"TORN")
+              assert json.loads(run(["recover"]).stdout)["removed_tmps"] == 1
+              assert json.loads(run(["reclaim"]).stdout)["preserved_pinned"] == 1
+              assert run(["get", "1", "1", "1"]).stdout == b"v1"
+              assert json.loads(run(["put-projection", "idx", "3", "3", "1", "0"], b"ev").stdout)["is_current"] is True
+              assert json.loads(run(["get-projection", "idx"]).stdout)["is_current"] is True
+          finally:
+              shutil.rmtree(d, ignore_errors=True)
+          print("Live Gen-10 native Store CLI CI verification PASSED")
+          PY

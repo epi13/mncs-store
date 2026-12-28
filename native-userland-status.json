@@ -20,6 +20,9 @@
     "adaptive_codecs": "src/store/codec.mncs",
     "adaptive_canonical_forms": "src/store/canonical.mncs",
     "publication_admission": "src/store/publication.mncs",
+    "native_disk_engine": "src/store/native_engine.mncs",
+    "native_cli_application": "programs/mncs_store_cli.mncs and apps/mncs-store-native.json",
+    "native_test_suite": "tests/native/store_native_tests.mncs",
     "typed_record_persistence": "tests/store_phase2.py::persist_typed_commit",
     "retained_execution": "tests/retained_session.py::RetainedEngine"
   },

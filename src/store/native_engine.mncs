@@ -1,0 +1,972 @@
+mncs 0.19;
+
+// store.native_engine.v1 — real, disk-backed Gen-10 native MNCS persistence engine
+// operating over `--grant-fs fs_root=<dir>` via `mncs.platform.fs_durable.v1`.
+//
+// Invariants enforced:
+// - Committed content chunks (`chk_<16hex>.bin`) are immutable & SHA-256 content-addressed.
+// - Logical identity (`store.identity.v1` 12B namespace+serial) is strictly distinct from
+//   content identity: identical payloads reuse one chunk without collapsing logical IDs.
+// - Generation manifests (`gen_<NNNN>.dat`) carry a 32-byte SHA-256 integrity digest.
+// - `head.dat` (48B) is swung atomically via `fsd.fs_durable_replace_1024` (pre/post
+//   `fs_sync_at` + dir barrier + readback) ONLY after chunks & manifest are durable.
+// - Exclusive writer lock (`store.lock`) via `fsd.fs_lock_acquire` (`O_CREAT | O_EXCL`).
+// - Canonical 132-byte `store.projection.v1` (PJ v1) records persisted durably.
+module store.native_engine.v1;
+
+use mncs.std.sha256.v1 as sha256;
+use mncs.std.byte_writer.v1 as bw;
+use mncs.platform.fs_durable.v1 as fsd;
+use store.identity.v1 as id;
+use store.projection.v1 as proj;
+use store.recovery.v1 as rec;
+use store.publication.v1 as pub;
+
+record Binding {
+    active: bool,
+    logical: [byte; 12],
+    content_hash: [byte; 32],
+    payload_len: u64
+}
+
+record BindingTable {
+    items: [Binding; 16],
+    count: u64
+}
+
+record HeadRecord {
+    valid: bool,
+    generation: u64,
+    binding_count: u64,
+    gen_hash: [byte; 32]
+}
+
+record GenRecord {
+    valid: bool,
+    generation: u64,
+    bindings: BindingTable,
+    gen_hash: [byte; 32]
+}
+
+record CommitReceipt {
+    ok: bool,
+    generation: u64,
+    binding_count: u64,
+    reused_chunk: bool,
+    content_hash: [byte; 32],
+    sync_barriers: u64,
+    error_code: u64
+}
+
+record ReadResult {
+    ok: bool,
+    generation: u64,
+    content_hash: [byte; 32],
+    payload: [byte; up_to 1024],
+    error_code: u64
+}
+
+record VerifyReport {
+    ok: bool,
+    store_class: u64,
+    gen_class: u64,
+    generation: u64,
+    binding_count: u64,
+    verified_chunks: u64,
+    orphan_tmps: u64,
+    error_code: u64
+}
+
+record RecoverReport {
+    ok: bool,
+    decision: u64,
+    generation: u64,
+    removed_tmps: u64,
+    removed_uncommitted_gens: u64,
+    error_code: u64
+}
+
+record ReclaimReport {
+    ok: bool,
+    head_gen: u64,
+    deleted_gens: u64,
+    deleted_chunks: u64,
+    preserved_pinned: u64,
+    error_code: u64
+}
+
+record ProjReadResult {
+    ok: bool,
+    is_current: bool,
+    canonical_gen: u64,
+    observed_gen: u64,
+    verification: u64,
+    status: u64,
+    error_code: u64
+}
+
+fn zero12() -> (result: [byte; 12]) { return [0; 12]; }
+fn zero32() -> (result: [byte; 32]) { return [0; 32]; }
+
+fn empty_binding() -> (result: Binding) {
+    return Binding { active: false, logical: zero12(), content_hash: zero32(), payload_len: 0 };
+}
+
+fn empty_table() -> (result: BindingTable) {
+    return BindingTable { items: [empty_binding(); 16], count: 0 };
+}
+
+fn hex_nibble(v: u64) -> (result: byte) {
+    let n: u64 = v % 16;
+    if n < 10 { return (48 +% n) as byte; }
+    return (87 +% n) as byte;
+}
+
+fn bytes32_eq(a: [byte; 32], b: [byte; 32]) -> (result: bool) {
+    iterate i over a carrying eq: bool = true {
+        next eq = eq && a[i] == b[i];
+    }
+    return eq;
+}
+
+fn put_u64_be(w: bw.ByteWriter, v: u64) -> (result: bw.ByteWriter) {
+    let w0: bw.ByteWriter = bw.put(w, ((v / 72057594037927936) % 256) as byte);
+    let w1: bw.ByteWriter = bw.put(w0, ((v / 281474976710656) % 256) as byte);
+    let w2: bw.ByteWriter = bw.put(w1, ((v / 1099511627776) % 256) as byte);
+    let w3: bw.ByteWriter = bw.put(w2, ((v / 4294967296) % 256) as byte);
+    let w4: bw.ByteWriter = bw.put(w3, ((v / 16777216) % 256) as byte);
+    let w5: bw.ByteWriter = bw.put(w4, ((v / 65536) % 256) as byte);
+    let w6: bw.ByteWriter = bw.put(w5, ((v / 256) % 256) as byte);
+    return bw.put(w6, (v % 256) as byte);
+}
+
+fn put_u32_be(w: bw.ByteWriter, v: u64) -> (result: bw.ByteWriter) {
+    let w0: bw.ByteWriter = bw.put(w, ((v / 16777216) % 256) as byte);
+    let w1: bw.ByteWriter = bw.put(w0, ((v / 65536) % 256) as byte);
+    let w2: bw.ByteWriter = bw.put(w1, ((v / 256) % 256) as byte);
+    return bw.put(w2, (v % 256) as byte);
+}
+
+fn read_u64_be(buf: [byte; up_to 1024], off: u64) -> (result: u64) {
+    if off +% 8 > buf.len { return 0; }
+    let b0: u64 = (buf[off] as u64) *% 72057594037927936;
+    let b1: u64 = b0 +% ((buf[off +% 1] as u64) *% 281474976710656);
+    let b2: u64 = b1 +% ((buf[off +% 2] as u64) *% 1099511627776);
+    let b3: u64 = b2 +% ((buf[off +% 3] as u64) *% 4294967296);
+    let b4: u64 = b3 +% ((buf[off +% 4] as u64) *% 16777216);
+    let b5: u64 = b4 +% ((buf[off +% 5] as u64) *% 65536);
+    let b6: u64 = b5 +% ((buf[off +% 6] as u64) *% 256);
+    return b6 +% (buf[off +% 7] as u64);
+}
+
+fn read_u32_be(buf: [byte; up_to 1024], off: u64) -> (result: u64) {
+    if off +% 4 > buf.len { return 0; }
+    let b0: u64 = (buf[off] as u64) *% 16777216;
+    let b1: u64 = b0 +% ((buf[off +% 1] as u64) *% 65536);
+    let b2: u64 = b1 +% ((buf[off +% 2] as u64) *% 256);
+    return b2 +% (buf[off +% 3] as u64);
+}
+
+fn slice12(buf: [byte; up_to 1024], off: u64) -> (result: [byte; 12]) {
+    let z: [byte; 12] = zero12();
+    if off +% 12 > buf.len { return z; }
+    iterate i up_to 12 carrying out: [byte; 12] = z {
+        next out = replace(out, i, buf[off +% i]);
+    }
+    return out;
+}
+
+fn slice32(buf: [byte; up_to 1024], off: u64) -> (result: [byte; 32]) {
+    let z: [byte; 32] = zero32();
+    if off +% 32 > buf.len { return z; }
+    iterate i up_to 32 carrying out: [byte; 32] = z {
+        next out = replace(out, i, buf[off +% i]);
+    }
+    return out;
+}
+
+fn lock_name() -> (result: [byte; up_to 64]) {
+    // "store.lock"
+    return [115, 116, 111, 114, 101, 46, 108, 111, 99, 107];
+}
+
+fn lock_holder() -> (result: [byte; up_to 64]) {
+    // "mncs-store-writer"
+    return [109, 110, 99, 115, 45, 115, 116, 111, 114, 101, 45, 119, 114, 105, 116, 101, 114];
+}
+
+fn head_name() -> (result: [byte; up_to 64]) {
+    // "head.dat"
+    return [104, 101, 97, 100, 46, 100, 97, 116];
+}
+
+fn head_tmp_name() -> (result: [byte; up_to 64]) {
+    // "tmp_head.tmp"
+    return [116, 109, 112, 95, 104, 101, 97, 100, 46, 116, 109, 112];
+}
+
+fn gen_filename(gen: u64) -> (result: [byte; up_to 64]) {
+    let d0: byte = (48 +% ((gen / 1000) % 10)) as byte;
+    let d1: byte = (48 +% ((gen / 100) % 10)) as byte;
+    let d2: byte = (48 +% ((gen / 10) % 10)) as byte;
+    let d3: byte = (48 +% (gen % 10)) as byte;
+    // "gen_NNNN.dat"
+    return [103, 101, 110, 95, d0, d1, d2, d3, 46, 100, 97, 116];
+}
+
+fn gen_tmp_filename(gen: u64) -> (result: [byte; up_to 64]) {
+    let d0: byte = (48 +% ((gen / 1000) % 10)) as byte;
+    let d1: byte = (48 +% ((gen / 100) % 10)) as byte;
+    let d2: byte = (48 +% ((gen / 10) % 10)) as byte;
+    let d3: byte = (48 +% (gen % 10)) as byte;
+    // "tmp_gen_NNNN.tmp"
+    return [116, 109, 112, 95, 103, 101, 110, 95, d0, d1, d2, d3, 46, 116, 109, 112];
+}
+
+fn pin_filename(gen: u64) -> (result: [byte; up_to 64]) {
+    let d0: byte = (48 +% ((gen / 1000) % 10)) as byte;
+    let d1: byte = (48 +% ((gen / 100) % 10)) as byte;
+    let d2: byte = (48 +% ((gen / 10) % 10)) as byte;
+    let d3: byte = (48 +% (gen % 10)) as byte;
+    // "pin_NNNN.dat"
+    return [112, 105, 110, 95, d0, d1, d2, d3, 46, 100, 97, 116];
+}
+
+fn hash_named_file(p0: byte, p1: byte, p2: byte, p3: byte, h: [byte; 32], s0: byte, s1: byte, s2: byte, s3: byte) -> (result: [byte; up_to 64]) {
+    return [
+        p0, p1, p2, p3,
+        hex_nibble((h[0] as u64) / 16), hex_nibble(h[0] as u64),
+        hex_nibble((h[1] as u64) / 16), hex_nibble(h[1] as u64),
+        hex_nibble((h[2] as u64) / 16), hex_nibble(h[2] as u64),
+        hex_nibble((h[3] as u64) / 16), hex_nibble(h[3] as u64),
+        hex_nibble((h[4] as u64) / 16), hex_nibble(h[4] as u64),
+        hex_nibble((h[5] as u64) / 16), hex_nibble(h[5] as u64),
+        hex_nibble((h[6] as u64) / 16), hex_nibble(h[6] as u64),
+        hex_nibble((h[7] as u64) / 16), hex_nibble(h[7] as u64),
+        s0, s1, s2, s3
+    ];
+}
+
+fn chunk_filename(h: [byte; 32]) -> (result: [byte; up_to 64]) {
+    // "chk_<16hex>.bin"
+    return hash_named_file(99, 104, 107, 95, h, 46, 98, 105, 110);
+}
+
+fn chunk_tmp_filename(h: [byte; 32]) -> (result: [byte; up_to 64]) {
+    // "tmp_<16hex>.tmp"
+    return hash_named_file(116, 109, 112, 95, h, 46, 116, 109, 112);
+}
+
+fn proj_filename(h: [byte; 32]) -> (result: [byte; up_to 64]) {
+    // "pj0_<16hex>.bin"
+    return hash_named_file(112, 106, 48, 95, h, 46, 98, 105, 110);
+}
+
+fn proj_tmp_filename(h: [byte; 32]) -> (result: [byte; up_to 64]) {
+    // "tpj_<16hex>.tmp"
+    return hash_named_file(116, 112, 106, 95, h, 46, 116, 109, 112);
+}
+
+fn read_chunk_step(w: bw.ByteWriter, idx: u64, chunk_idx: u64, total: u64) -> (result: bw.ByteWriter)
+    capability fs_root
+    effect fs_read authorized_by fs_root
+{
+    let off: u64 = chunk_idx *% 64;
+    if off >= total { return w; }
+    let rem: u64 = total -% off;
+    let want: u64 = select(rem <= 64, rem, 64);
+    let chunk: [byte; up_to 64] = fs_read_bytes_at(idx, off, want);
+    return bw.append(w, chunk);
+}
+
+fn read_file_1024(name: [byte; up_to 64]) -> (result: fsd.CheckedRead1024)
+    capability fs_root
+    effect fs_list authorized_by fs_root
+    effect fs_read authorized_by fs_root
+{
+    let idx: u64 = fsd.fs_find_entry(name);
+    if idx >= 1024 {
+        return fsd.CheckedRead1024 { status: 1, size: 0, truncated: false, data: [] };
+    }
+    if fs_entry_kind_at(idx) != 0 {
+        return fsd.CheckedRead1024 { status: 2, size: 0, truncated: false, data: [] };
+    }
+    let sz: u64 = fs_entry_size_at(idx);
+    if sz > 1024 {
+        return fsd.CheckedRead1024 { status: 4, size: sz, truncated: true, data: [] };
+    }
+    if sz == 0 {
+        return fsd.CheckedRead1024 { status: 0, size: 0, truncated: false, data: [] };
+    }
+    iterate ci up_to 16 carrying w: bw.ByteWriter = bw.open() {
+        next w = read_chunk_step(w, idx, ci, sz);
+    }
+    return fsd.CheckedRead1024 { status: 0, size: sz, truncated: false, data: bw.finish(w) };
+}
+
+fn encode_head(gen: u64, bcount: u64, gen_hash: [byte; 32]) -> (result: [byte; up_to 1024]) {
+    let w0: bw.ByteWriter = bw.append(bw.open(), [77, 72, 48, 49]); // "MH01"
+    let w1: bw.ByteWriter = put_u64_be(w0, gen);
+    let w2: bw.ByteWriter = put_u32_be(w1, bcount);
+    let w3: bw.ByteWriter = bw.append(w2, gen_hash[0..32]);
+    return bw.finish(w3);
+}
+
+fn decode_head(raw: [byte; up_to 1024]) -> (result: HeadRecord) {
+    if raw.len != 48 {
+        return HeadRecord { valid: false, generation: 0, binding_count: 0, gen_hash: zero32() };
+    }
+    if raw[0] != 77 || raw[1] != 72 || raw[2] != 48 || raw[3] != 49 {
+        return HeadRecord { valid: false, generation: 0, binding_count: 0, gen_hash: zero32() };
+    }
+    let gen: u64 = read_u64_be(raw, 4);
+    let bcount: u64 = read_u32_be(raw, 12);
+    let gh: [byte; 32] = slice32(raw, 16);
+    if bcount > 16 {
+        return HeadRecord { valid: false, generation: 0, binding_count: 0, gen_hash: zero32() };
+    }
+    return HeadRecord { valid: true, generation: gen, binding_count: bcount, gen_hash: gh };
+}
+
+fn append_binding_step(w: bw.ByteWriter, tbl: BindingTable, i: u64) -> (result: bw.ByteWriter) {
+    if i >= tbl.count { return w; }
+    let b: Binding = tbl.items[i];
+    let w1: bw.ByteWriter = bw.append(w, b.logical[0..12]);
+    let w2: bw.ByteWriter = bw.append(w1, b.content_hash[0..32]);
+    return put_u32_be(w2, b.payload_len);
+}
+
+fn encode_gen_body(gen: u64, tbl: BindingTable) -> (result: [byte; up_to 1024]) {
+    // 24-byte header prefix: "MG01" + gen(8) + count(8) + zero(4), then count*48B bindings
+    let w0: bw.ByteWriter = bw.append(bw.open(), [77, 71, 48, 49]);
+    let w1: bw.ByteWriter = put_u64_be(w0, gen);
+    let w2: bw.ByteWriter = put_u64_be(w1, tbl.count);
+    let w3: bw.ByteWriter = put_u32_be(w2, 0);
+    iterate i up_to 16 carrying wb: bw.ByteWriter = w3 {
+        next wb = append_binding_step(wb, tbl, i);
+    }
+    return bw.finish(wb);
+}
+
+fn encode_gen_full(gen: u64, tbl: BindingTable) -> (result: [byte; up_to 1024]) {
+    let body: [byte; up_to 1024] = encode_gen_body(gen, tbl);
+    let digest: [byte; 32] = sha256.digest_standard(body);
+    let w0: bw.ByteWriter = bw.append(bw.open(), body);
+    let w1: bw.ByteWriter = bw.append(w0, digest[0..32]);
+    return bw.finish(w1);
+}
+
+fn decode_binding_step(tbl: BindingTable, raw: [byte; up_to 1024], i: u64, count: u64) -> (result: BindingTable) {
+    if i >= count { return tbl; }
+    let off: u64 = 24 +% (i *% 48);
+    let b: Binding = Binding {
+        active: true,
+        logical: slice12(raw, off),
+        content_hash: slice32(raw, off +% 12),
+        payload_len: read_u32_be(raw, off +% 44)
+    };
+    return BindingTable { items: replace(tbl.items, i, b), count: tbl.count +% 1 };
+}
+
+fn decode_gen_full(raw: [byte; up_to 1024]) -> (result: GenRecord) {
+    if raw.len < 56 {
+        return GenRecord { valid: false, generation: 0, bindings: empty_table(), gen_hash: zero32() };
+    }
+    if raw[0] != 77 || raw[1] != 71 || raw[2] != 48 || raw[3] != 49 {
+        return GenRecord { valid: false, generation: 0, bindings: empty_table(), gen_hash: zero32() };
+    }
+    let gen: u64 = read_u64_be(raw, 4);
+    let count: u64 = read_u64_be(raw, 12);
+    if count > 16 {
+        return GenRecord { valid: false, generation: 0, bindings: empty_table(), gen_hash: zero32() };
+    }
+    let body_len: u64 = 24 +% (count *% 48);
+    if raw.len != body_len +% 32 {
+        return GenRecord { valid: false, generation: 0, bindings: empty_table(), gen_hash: zero32() };
+    }
+    let stored_digest: [byte; 32] = slice32(raw, body_len);
+    let body_slice: [byte; up_to 1024] = raw[0..body_len];
+    let computed: [byte; 32] = sha256.digest_standard(body_slice);
+    if !bytes32_eq(stored_digest, computed) {
+        return GenRecord { valid: false, generation: 0, bindings: empty_table(), gen_hash: zero32() };
+    }
+    iterate i up_to 16 carrying tbl: BindingTable = empty_table() {
+        next tbl = decode_binding_step(tbl, raw, i, count);
+    }
+    return GenRecord { valid: true, generation: gen, bindings: tbl, gen_hash: stored_digest };
+}
+
+fn find_binding_step(found: u64, tbl: BindingTable, logical: [byte; 12], i: u64) -> (result: u64) {
+    if found < 16 || i >= tbl.count { return found; }
+    if id.object_equal(tbl.items[i].logical, logical) { return i; }
+    return found;
+}
+
+fn find_binding(tbl: BindingTable, logical: [byte; 12]) -> (result: u64) {
+    iterate i up_to 16 carrying found: u64 = 16 {
+        next found = find_binding_step(found, tbl, logical, i);
+    }
+    return found;
+}
+
+fn upsert_binding(tbl: BindingTable, logical: [byte; 12], chash: [byte; 32], plen: u64) -> (result: BindingTable) {
+    let pos: u64 = find_binding(tbl, logical);
+    let nb: Binding = Binding { active: true, logical: logical, content_hash: chash, payload_len: plen };
+    if pos < 16 {
+        return BindingTable { items: replace(tbl.items, pos, nb), count: tbl.count };
+    }
+    if tbl.count >= 16 {
+        return tbl;
+    }
+    return BindingTable { items: replace(tbl.items, tbl.count, nb), count: tbl.count +% 1 };
+}
+
+fn load_head() -> (result: HeadRecord)
+    capability fs_root
+    effect fs_list authorized_by fs_root
+    effect fs_read authorized_by fs_root
+{
+    let r: fsd.CheckedRead1024 = read_file_1024(head_name());
+    if r.status != 0 {
+        return HeadRecord { valid: false, generation: 0, binding_count: 0, gen_hash: zero32() };
+    }
+    return decode_head(r.data);
+}
+
+fn load_gen(gen: u64) -> (result: GenRecord)
+    capability fs_root
+    effect fs_list authorized_by fs_root
+    effect fs_read authorized_by fs_root
+{
+    let r: fsd.CheckedRead1024 = read_file_1024(gen_filename(gen));
+    if r.status != 0 {
+        return GenRecord { valid: false, generation: 0, bindings: empty_table(), gen_hash: zero32() };
+    }
+    return decode_gen_full(r.data);
+}
+
+// Atomic durable put of one typed logical object (namespace, serial) -> payload.
+fn put_object(ns: u32, serial: u64, payload: [byte; up_to 1024]) -> (result: CommitReceipt)
+    capability fs_root
+    effect fs_list authorized_by fs_root
+    effect fs_read authorized_by fs_root
+    effect fs_write authorized_by fs_root
+{
+    if payload.len == 0 {
+        return CommitReceipt { ok: false, generation: 0, binding_count: 0, reused_chunk: false, content_hash: zero32(), sync_barriers: 0, error_code: 4 };
+    }
+    let bound: fsd.ScanBoundCheck = fsd.fs_scan_bound_check(1024);
+    if !bound.ok {
+        return CommitReceipt { ok: false, generation: 0, binding_count: 0, reused_chunk: false, content_hash: zero32(), sync_barriers: 0, error_code: 9 };
+    }
+    let lk: fsd.DurableOpReceipt = fsd.fs_lock_acquire(lock_name(), lock_holder());
+    if lk.status != 0 {
+        return CommitReceipt { ok: false, generation: 0, binding_count: 0, reused_chunk: false, content_hash: zero32(), sync_barriers: 0, error_code: 7 };
+    }
+
+    let logical: [byte; 12] = id.object_encode(ns, serial);
+    let chash: [byte; 32] = sha256.digest_standard(payload);
+    let cname: [byte; up_to 64] = chunk_filename(chash);
+    let existing_chk: fsd.CheckedRead1024 = read_file_1024(cname);
+    let reused: bool = existing_chk.status == 0 && bytes32_eq(sha256.digest_standard(existing_chk.data), chash);
+    let chk_barriers: u64 = 0;
+
+    if !reused {
+        let cr: fsd.DurableOpReceipt = fsd.fs_durable_replace_1024(cname, chunk_tmp_filename(chash), payload);
+        if cr.status != 0 {
+            let _: bool = fsd.fs_lock_release(lock_name());
+            return CommitReceipt { ok: false, generation: 0, binding_count: 0, reused_chunk: false, content_hash: chash, sync_barriers: 0, error_code: 10 };
+        }
+    }
+
+    let head_exists: bool = fsd.fs_find_entry(head_name()) < 1024;
+    let cur_head: HeadRecord = load_head();
+    if head_exists && !cur_head.valid {
+        // Never silently reinitialize a corrupt store!
+        let _: bool = fsd.fs_lock_release(lock_name());
+        return CommitReceipt { ok: false, generation: 0, binding_count: 0, reused_chunk: reused, content_hash: chash, sync_barriers: 0, error_code: 2 };
+    }
+
+    let base_tbl: BindingTable = empty_table();
+    let next_gen: u64 = 1;
+    if cur_head.valid {
+        let prev_gen: GenRecord = load_gen(cur_head.generation);
+        if !prev_gen.valid || !bytes32_eq(prev_gen.gen_hash, cur_head.gen_hash) {
+            let _: bool = fsd.fs_lock_release(lock_name());
+            return CommitReceipt { ok: false, generation: cur_head.generation, binding_count: 0, reused_chunk: reused, content_hash: chash, sync_barriers: 0, error_code: 4 };
+        }
+        let already_present: bool = find_binding(prev_gen.bindings, logical) < 16;
+        if !already_present && prev_gen.bindings.count >= 16 {
+            let _: bool = fsd.fs_lock_release(lock_name());
+            return CommitReceipt { ok: false, generation: cur_head.generation, binding_count: prev_gen.bindings.count, reused_chunk: reused, content_hash: chash, sync_barriers: 0, error_code: 9 };
+        }
+        let updated: BindingTable = upsert_binding(prev_gen.bindings, logical, chash, payload.len);
+        let ng: u64 = cur_head.generation +% 1;
+        let gen_bytes: [byte; up_to 1024] = encode_gen_full(ng, updated);
+        let gr: fsd.DurableOpReceipt = fsd.fs_durable_replace_1024(gen_filename(ng), gen_tmp_filename(ng), gen_bytes);
+        if gr.status != 0 {
+            let _: bool = fsd.fs_lock_release(lock_name());
+            return CommitReceipt { ok: false, generation: cur_head.generation, binding_count: prev_gen.bindings.count, reused_chunk: reused, content_hash: chash, sync_barriers: 0, error_code: 11 };
+        }
+        let admit: u64 = pub.publication_admit(true, true, gr.sync_barriers == 2, true);
+        if admit != 0 {
+            let _: bool = fsd.fs_lock_release(lock_name());
+            return CommitReceipt { ok: false, generation: cur_head.generation, binding_count: prev_gen.bindings.count, reused_chunk: reused, content_hash: chash, sync_barriers: gr.sync_barriers, error_code: 12 };
+        }
+        let gen_hash: [byte; 32] = slice32(gen_bytes, gen_bytes.len -% 32);
+        let hr: fsd.DurableOpReceipt = fsd.fs_durable_replace_1024(head_name(), head_tmp_name(), encode_head(ng, updated.count, gen_hash));
+        let _: bool = fsd.fs_lock_release(lock_name());
+        if hr.status != 0 {
+            return CommitReceipt { ok: false, generation: ng, binding_count: updated.count, reused_chunk: reused, content_hash: chash, sync_barriers: gr.sync_barriers +% hr.sync_barriers, error_code: 13 };
+        }
+        return CommitReceipt { ok: true, generation: ng, binding_count: updated.count, reused_chunk: reused, content_hash: chash, sync_barriers: gr.sync_barriers +% hr.sync_barriers, error_code: 0 };
+    }
+
+    let first_tbl: BindingTable = upsert_binding(base_tbl, logical, chash, payload.len);
+    let gen1_bytes: [byte; up_to 1024] = encode_gen_full(next_gen, first_tbl);
+    let gr1: fsd.DurableOpReceipt = fsd.fs_durable_replace_1024(gen_filename(next_gen), gen_tmp_filename(next_gen), gen1_bytes);
+    if gr1.status != 0 {
+        let _: bool = fsd.fs_lock_release(lock_name());
+        return CommitReceipt { ok: false, generation: 0, binding_count: 0, reused_chunk: reused, content_hash: chash, sync_barriers: 0, error_code: 11 };
+    }
+    let gen1_hash: [byte; 32] = slice32(gen1_bytes, gen1_bytes.len -% 32);
+    let hr1: fsd.DurableOpReceipt = fsd.fs_durable_replace_1024(head_name(), head_tmp_name(), encode_head(next_gen, first_tbl.count, gen1_hash));
+    let _: bool = fsd.fs_lock_release(lock_name());
+    if hr1.status != 0 {
+        return CommitReceipt { ok: false, generation: next_gen, binding_count: first_tbl.count, reused_chunk: reused, content_hash: chash, sync_barriers: gr1.sync_barriers +% hr1.sync_barriers, error_code: 13 };
+    }
+    return CommitReceipt { ok: true, generation: next_gen, binding_count: first_tbl.count, reused_chunk: reused, content_hash: chash, sync_barriers: gr1.sync_barriers +% hr1.sync_barriers +% chk_barriers, error_code: 0 };
+}
+
+// Verified read of logical object (ns, serial) at head (opt_gen == 0) or pinned snapshot opt_gen.
+fn get_object(ns: u32, serial: u64, opt_gen: u64) -> (result: ReadResult)
+    capability fs_root
+    effect fs_list authorized_by fs_root
+    effect fs_read authorized_by fs_root
+{
+    let head: HeadRecord = load_head();
+    if !head.valid {
+        return ReadResult { ok: false, generation: 0, content_hash: zero32(), payload: [], error_code: 2 };
+    }
+    let target_gen: u64 = select(opt_gen > 0, opt_gen, head.generation);
+    let gr: GenRecord = load_gen(target_gen);
+    if !gr.valid {
+        return ReadResult { ok: false, generation: target_gen, content_hash: zero32(), payload: [], error_code: 4 };
+    }
+    if opt_gen == 0 && !bytes32_eq(gr.gen_hash, head.gen_hash) {
+        return ReadResult { ok: false, generation: target_gen, content_hash: zero32(), payload: [], error_code: 4 };
+    }
+    let logical: [byte; 12] = id.object_encode(ns, serial);
+    let pos: u64 = find_binding(gr.bindings, logical);
+    if pos >= 16 {
+        return ReadResult { ok: false, generation: target_gen, content_hash: zero32(), payload: [], error_code: 1 };
+    }
+    let b: Binding = gr.bindings.items[pos];
+    let chk: fsd.CheckedRead1024 = read_file_1024(chunk_filename(b.content_hash));
+    if chk.status != 0 {
+        return ReadResult { ok: false, generation: target_gen, content_hash: b.content_hash, payload: [], error_code: 5 };
+    }
+    if chk.size != b.payload_len || !bytes32_eq(sha256.digest_standard(chk.data), b.content_hash) {
+        return ReadResult { ok: false, generation: target_gen, content_hash: b.content_hash, payload: [], error_code: 6 };
+    }
+    return ReadResult { ok: true, generation: target_gen, content_hash: b.content_hash, payload: chk.data, error_code: 0 };
+}
+
+record ChunkVerifyAcc {
+    all_present: bool,
+    all_valid: bool,
+    verified_count: u64
+}
+
+fn verify_one_chunk(acc: ChunkVerifyAcc, tbl: BindingTable, i: u64) -> (result: ChunkVerifyAcc)
+    capability fs_root
+    effect fs_list authorized_by fs_root
+    effect fs_read authorized_by fs_root
+{
+    if i >= tbl.count { return acc; }
+    let b: Binding = tbl.items[i];
+    let chk: fsd.CheckedRead1024 = read_file_1024(chunk_filename(b.content_hash));
+    if chk.status != 0 {
+        return ChunkVerifyAcc { all_present: false, all_valid: acc.all_valid, verified_count: acc.verified_count };
+    }
+    let ok_hash: bool = chk.size == b.payload_len && bytes32_eq(sha256.digest_standard(chk.data), b.content_hash);
+    if !ok_hash {
+        return ChunkVerifyAcc { all_present: acc.all_present, all_valid: false, verified_count: acc.verified_count };
+    }
+    return ChunkVerifyAcc { all_present: acc.all_present, all_valid: acc.all_valid, verified_count: acc.verified_count +% 1 };
+}
+
+fn is_tmp_name(nm: [byte; up_to 64]) -> (result: bool) {
+    if nm.len < 8 { return false; }
+    let n: u64 = nm.len;
+    return nm[n -% 4] == 46 && nm[n -% 3] == 116 && nm[n -% 2] == 109 && nm[n -% 1] == 112;
+}
+
+fn count_tmps_step(c: u64, i: u64, lim: u64) -> (result: u64)
+    capability fs_root
+    effect fs_list authorized_by fs_root
+{
+    if i >= lim { return c; }
+    let nm: [byte; up_to 64] = fs_entry_name_at(i);
+    if is_tmp_name(nm) { return c +% 1; }
+    return c;
+}
+
+fn verify_store() -> (result: VerifyReport)
+    capability fs_root
+    effect fs_list authorized_by fs_root
+    effect fs_read authorized_by fs_root
+{
+    let total: u64 = fs_list_count();
+    let lim: u64 = select(total <= 1024, total, 1024);
+    iterate ti up_to 1024 carrying tmps: u64 = 0 {
+        next tmps = count_tmps_step(tmps, ti, lim);
+    }
+
+    let head_present: bool = fsd.fs_find_entry(head_name()) < 1024;
+    let head: HeadRecord = load_head();
+    let gen: GenRecord = select(head.valid, load_gen(head.generation), GenRecord { valid: false, generation: 0, bindings: empty_table(), gen_hash: zero32() });
+    let sclass: u64 = rec.classify_store(head_present, head.valid, gen.valid);
+    if sclass != 0 {
+        return VerifyReport { ok: false, store_class: sclass, gen_class: 1, generation: head.generation, binding_count: 0, verified_chunks: 0, orphan_tmps: tmps, error_code: sclass };
+    }
+    let root_ok: bool = bytes32_eq(gen.gen_hash, head.gen_hash) && gen.bindings.count == head.binding_count;
+    iterate ci up_to 16 carrying ca: ChunkVerifyAcc = ChunkVerifyAcc { all_present: true, all_valid: true, verified_count: 0 } {
+        next ca = verify_one_chunk(ca, gen.bindings, ci);
+    }
+    let gclass: u64 = rec.classify_generation(gen.valid, ca.all_present, ca.all_valid, root_ok);
+    return VerifyReport {
+        ok: gclass == 0,
+        store_class: 0,
+        gen_class: gclass,
+        generation: head.generation,
+        binding_count: gen.bindings.count,
+        verified_chunks: ca.verified_count,
+        orphan_tmps: tmps,
+        error_code: select(gclass == 0, 0, gclass +% 3)
+    };
+}
+
+fn is_gen_file_name(nm: [byte; up_to 64]) -> (result: bool) {
+    // "gen_NNNN.dat" (12 bytes)
+    if nm.len != 12 { return false; }
+    return nm[0] == 103 && nm[1] == 101 && nm[2] == 110 && nm[3] == 95
+        && nm[8] == 46 && nm[9] == 100 && nm[10] == 97 && nm[11] == 116;
+}
+
+fn is_chunk_file_name(nm: [byte; up_to 64]) -> (result: bool) {
+    // "chk_<16hex>.bin" (24 bytes)
+    if nm.len != 24 { return false; }
+    return nm[0] == 99 && nm[1] == 104 && nm[2] == 107 && nm[3] == 95
+        && nm[20] == 46 && nm[21] == 98 && nm[22] == 105 && nm[23] == 110;
+}
+
+fn parse_4digit(nm: [byte; up_to 64], off: u64) -> (result: u64) {
+    if off +% 4 > nm.len { return 999999; }
+    let d0: u64 = (nm[off] as u64) -% 48;
+    let d1: u64 = (nm[off +% 1] as u64) -% 48;
+    let d2: u64 = (nm[off +% 2] as u64) -% 48;
+    let d3: u64 = (nm[off +% 3] as u64) -% 48;
+    if d0 > 9 || d1 > 9 || d2 > 9 || d3 > 9 { return 999999; }
+    return (d0 *% 1000) +% (d1 *% 100) +% (d2 *% 10) +% d3;
+}
+
+fn find_uncommitted_target(found: u64, i: u64, lim: u64, head_gen: u64) -> (result: u64)
+    capability fs_root
+    effect fs_list authorized_by fs_root
+{
+    if found < 1024 || i >= lim { return found; }
+    let nm: [byte; up_to 64] = fs_entry_name_at(i);
+    if is_tmp_name(nm) { return i; }
+    if is_gen_file_name(nm) {
+        let gnum: u64 = parse_4digit(nm, 4);
+        if gnum > head_gen && gnum < 999999 { return i; }
+    }
+    return found;
+}
+
+record CleanupAcc {
+    tmps: u64,
+    gens: u64
+}
+
+fn recover_cleanup_pass(acc: CleanupAcc, head_gen: u64) -> (result: CleanupAcc)
+    capability fs_root
+    effect fs_list authorized_by fs_root
+    effect fs_write authorized_by fs_root
+{
+    let cnt: u64 = fs_list_count();
+    let lim: u64 = select(cnt <= 1024, cnt, 1024);
+    iterate i up_to 1024 carrying target: u64 = 1024 {
+        next target = find_uncommitted_target(target, i, lim, head_gen);
+    }
+    if target >= 1024 { return acc; }
+    let nm: [byte; up_to 64] = fs_entry_name_at(target);
+    let was_tmp: bool = is_tmp_name(nm);
+    let _: u64 = fs_delete_at(target);
+    return CleanupAcc {
+        tmps: acc.tmps +% select(was_tmp, 1, 0),
+        gens: acc.gens +% select(was_tmp, 0, 1)
+    };
+}
+
+// Recovery: verifies committed head generation via store.recovery.v1, then prunes
+// uncommitted `tmp_*.tmp` and uncommitted `gen_M.dat` (M > head.gen) without ever
+// modifying committed generations.
+fn recover_store() -> (result: RecoverReport)
+    capability fs_root
+    effect fs_list authorized_by fs_root
+    effect fs_read authorized_by fs_root
+    effect fs_write authorized_by fs_root
+{
+    let lk: fsd.DurableOpReceipt = fsd.fs_lock_acquire(lock_name(), lock_holder());
+    if lk.status != 0 {
+        return RecoverReport { ok: false, decision: 2, generation: 0, removed_tmps: 0, removed_uncommitted_gens: 0, error_code: 7 };
+    }
+    let vr: VerifyReport = verify_store();
+    let dec: u64 = rec.recover_decide(vr.ok, 1);
+    if dec == 2 {
+        let _: bool = fsd.fs_lock_release(lock_name());
+        return RecoverReport { ok: false, decision: 2, generation: vr.generation, removed_tmps: 0, removed_uncommitted_gens: 0, error_code: vr.error_code };
+    }
+    iterate p up_to 32 carrying ca: CleanupAcc = CleanupAcc { tmps: 0, gens: 0 } {
+        next ca = recover_cleanup_pass(ca, vr.generation);
+    }
+    let _: bool = fsd.fs_lock_release(lock_name());
+    return RecoverReport { ok: true, decision: dec, generation: vr.generation, removed_tmps: ca.tmps, removed_uncommitted_gens: ca.gens, error_code: 0 };
+}
+
+fn pin_gen(gen: u64) -> (ok: bool)
+    capability fs_root
+    effect fs_list authorized_by fs_root
+    effect fs_read authorized_by fs_root
+    effect fs_write authorized_by fs_root
+{
+    let gr: GenRecord = load_gen(gen);
+    if !gr.valid { return false; }
+    let r: fsd.DurableOpReceipt = fsd.fs_durable_create(pin_filename(gen), [80, 73, 78, 49]);
+    return r.status == 0;
+}
+
+fn unpin_gen(gen: u64) -> (ok: bool)
+    capability fs_root
+    effect fs_list authorized_by fs_root
+    effect fs_write authorized_by fs_root
+{
+    let idx: u64 = fsd.fs_find_entry(pin_filename(gen));
+    if idx >= 1024 { return false; }
+    let _: u64 = fs_delete_at(idx);
+    return true;
+}
+
+fn chunk_in_table_step(found: bool, tbl: BindingTable, cname: [byte; up_to 64], i: u64) -> (result: bool) {
+    if found || i >= tbl.count { return found; }
+    return fsd.bytes_eq_64(chunk_filename(tbl.items[i].content_hash), cname);
+}
+
+fn chunk_in_table(tbl: BindingTable, cname: [byte; up_to 64]) -> (result: bool) {
+    iterate i up_to 16 carrying found: bool = false {
+        next found = chunk_in_table_step(found, tbl, cname, i);
+    }
+    return found;
+}
+
+fn chunk_referenced_by_gen_step(found: bool, i: u64, lim: u64, cname: [byte; up_to 64]) -> (result: bool)
+    capability fs_root
+    effect fs_list authorized_by fs_root
+    effect fs_read authorized_by fs_root
+{
+    if found || i >= lim { return found; }
+    let nm: [byte; up_to 64] = fs_entry_name_at(i);
+    if !is_gen_file_name(nm) { return false; }
+    let gnum: u64 = parse_4digit(nm, 4);
+    let gr: GenRecord = load_gen(gnum);
+    if !gr.valid { return false; }
+    return chunk_in_table(gr.bindings, cname);
+}
+
+fn chunk_referenced_anywhere(cname: [byte; up_to 64]) -> (result: bool)
+    capability fs_root
+    effect fs_list authorized_by fs_root
+    effect fs_read authorized_by fs_root
+{
+    let cnt: u64 = fs_list_count();
+    let lim: u64 = select(cnt <= 1024, cnt, 1024);
+    iterate i up_to 1024 carrying refd: bool = false {
+        next refd = chunk_referenced_by_gen_step(refd, i, lim, cname);
+    }
+    return refd;
+}
+
+fn find_reclaimable_gen(found: u64, i: u64, lim: u64, head_gen: u64) -> (result: u64)
+    capability fs_root
+    effect fs_list authorized_by fs_root
+{
+    if found < 1024 || i >= lim { return found; }
+    let nm: [byte; up_to 64] = fs_entry_name_at(i);
+    if !is_gen_file_name(nm) { return found; }
+    let gnum: u64 = parse_4digit(nm, 4);
+    if gnum >= head_gen || gnum >= 999999 { return found; }
+    if fsd.fs_find_entry(pin_filename(gnum)) < 1024 { return found; }
+    return i;
+}
+
+fn reclaim_one_gen(deleted: u64, head_gen: u64) -> (result: u64)
+    capability fs_root
+    effect fs_list authorized_by fs_root
+    effect fs_write authorized_by fs_root
+{
+    let cnt: u64 = fs_list_count();
+    let lim: u64 = select(cnt <= 1024, cnt, 1024);
+    iterate i up_to 1024 carrying target: u64 = 1024 {
+        next target = find_reclaimable_gen(target, i, lim, head_gen);
+    }
+    if target >= 1024 { return deleted; }
+    let _: u64 = fs_delete_at(target);
+    return deleted +% 1;
+}
+
+fn find_unreachable_chunk(found: u64, i: u64, lim: u64) -> (result: u64)
+    capability fs_root
+    effect fs_list authorized_by fs_root
+    effect fs_read authorized_by fs_root
+{
+    if found < 1024 || i >= lim { return found; }
+    let nm: [byte; up_to 64] = fs_entry_name_at(i);
+    if !is_chunk_file_name(nm) { return found; }
+    if chunk_referenced_anywhere(nm) { return found; }
+    return i;
+}
+
+fn reclaim_one_chunk(deleted: u64) -> (result: u64)
+    capability fs_root
+    effect fs_list authorized_by fs_root
+    effect fs_read authorized_by fs_root
+    effect fs_write authorized_by fs_root
+{
+    let cnt: u64 = fs_list_count();
+    let lim: u64 = select(cnt <= 1024, cnt, 1024);
+    iterate i up_to 1024 carrying target: u64 = 1024 {
+        next target = find_unreachable_chunk(target, i, lim);
+    }
+    if target >= 1024 { return deleted; }
+    let _: u64 = fs_delete_at(target);
+    return deleted +% 1;
+}
+
+fn count_pinned_step(c: u64, i: u64, lim: u64, head_gen: u64) -> (result: u64)
+    capability fs_root
+    effect fs_list authorized_by fs_root
+{
+    if i >= lim { return c; }
+    let nm: [byte; up_to 64] = fs_entry_name_at(i);
+    if !is_gen_file_name(nm) { return c; }
+    let gnum: u64 = parse_4digit(nm, 4);
+    if gnum < head_gen { return c +% 1; }
+    return c;
+}
+
+fn reclaim_store() -> (result: ReclaimReport)
+    capability fs_root
+    effect fs_list authorized_by fs_root
+    effect fs_read authorized_by fs_root
+    effect fs_write authorized_by fs_root
+{
+    let lk: fsd.DurableOpReceipt = fsd.fs_lock_acquire(lock_name(), lock_holder());
+    if lk.status != 0 {
+        return ReclaimReport { ok: false, head_gen: 0, deleted_gens: 0, deleted_chunks: 0, preserved_pinned: 0, error_code: 7 };
+    }
+    let head: HeadRecord = load_head();
+    if !head.valid {
+        let _: bool = fsd.fs_lock_release(lock_name());
+        return ReclaimReport { ok: false, head_gen: 0, deleted_gens: 0, deleted_chunks: 0, preserved_pinned: 0, error_code: 2 };
+    }
+    iterate gp up_to 32 carrying dg: u64 = 0 {
+        next dg = reclaim_one_gen(dg, head.generation);
+    }
+    iterate cp up_to 32 carrying dc: u64 = 0 {
+        next dc = reclaim_one_chunk(dc);
+    }
+    let cnt: u64 = fs_list_count();
+    let lim: u64 = select(cnt <= 1024, cnt, 1024);
+    iterate pi up_to 1024 carrying pinned: u64 = 0 {
+        next pinned = count_pinned_step(pinned, pi, lim, head.generation);
+    }
+    let _: bool = fsd.fs_lock_release(lock_name());
+    return ReclaimReport { ok: true, head_gen: head.generation, deleted_gens: dg, deleted_chunks: dc, preserved_pinned: pinned, error_code: 0 };
+}
+
+// Persist a canonical 132-byte store.projection.v1 (PJ v1) record durably.
+fn put_projection(
+    proj_id: [byte; 32],
+    canonical_gen: u64,
+    observed_gen: u64,
+    verification: u64,
+    status: u64,
+    evidence_id: [byte; 32],
+    supersedes_id: [byte; 32]
+) -> (result: ProjReadResult)
+    capability fs_root
+    effect fs_list authorized_by fs_root
+    effect fs_read authorized_by fs_root
+    effect fs_write authorized_by fs_root
+{
+    let encoded: [byte; 132] = proj.encode_fields(proj_id, canonical_gen, observed_gen, verification, status, evidence_id, supersedes_id);
+    let vcode: u64 = proj.validate_exact(encoded);
+    if vcode != 0 {
+        return ProjReadResult { ok: false, is_current: false, canonical_gen: 0, observed_gen: 0, verification: 0, status: 0, error_code: vcode };
+    }
+    let lk: fsd.DurableOpReceipt = fsd.fs_lock_acquire(lock_name(), lock_holder());
+    if lk.status != 0 {
+        return ProjReadResult { ok: false, is_current: false, canonical_gen: 0, observed_gen: 0, verification: 0, status: 0, error_code: 7 };
+    }
+    let w: bw.ByteWriter = bw.append(bw.open(), encoded[0..132]);
+    let wr: fsd.DurableOpReceipt = fsd.fs_durable_replace_1024(proj_filename(proj_id), proj_tmp_filename(proj_id), bw.finish(w));
+    let _: bool = fsd.fs_lock_release(lock_name());
+    if wr.status != 0 {
+        return ProjReadResult { ok: false, is_current: false, canonical_gen: 0, observed_gen: 0, verification: 0, status: 0, error_code: wr.status };
+    }
+    return ProjReadResult {
+        ok: true,
+        is_current: proj.is_current(encoded),
+        canonical_gen: canonical_gen,
+        observed_gen: observed_gen,
+        verification: verification,
+        status: status,
+        error_code: 0
+    };
+}
+
+fn copy_to_132(src: [byte; up_to 1024]) -> (result: [byte; 132]) {
+    let z: [byte; 132] = [0; 132];
+    if src.len < 132 { return z; }
+    iterate i up_to 132 carrying out: [byte; 132] = z {
+        next out = replace(out, i, src[i]);
+    }
+    return out;
+}
+
+fn get_projection(proj_id: [byte; 32]) -> (result: ProjReadResult)
+    capability fs_root
+    effect fs_list authorized_by fs_root
+    effect fs_read authorized_by fs_root
+{
+    let r: fsd.CheckedRead1024 = read_file_1024(proj_filename(proj_id));
+    if r.status != 0 || r.size != 132 {
+        return ProjReadResult { ok: false, is_current: false, canonical_gen: 0, observed_gen: 0, verification: 0, status: 0, error_code: 1 };
+    }
+    let fixed: [byte; 132] = copy_to_132(r.data);
+    let vcode: u64 = proj.validate_exact(fixed);
+    if vcode != 0 {
+        return ProjReadResult { ok: false, is_current: false, canonical_gen: 0, observed_gen: 0, verification: 0, status: 0, error_code: vcode };
+    }
+    return ProjReadResult {
+        ok: true,
+        is_current: proj.is_current(fixed),
+        canonical_gen: proj.canonical_generation(fixed),
+        observed_gen: proj.observed_generation(fixed),
+        verification: proj.verification(fixed),
+        status: proj.status(fixed),
+        error_code: 0
+    };
+}

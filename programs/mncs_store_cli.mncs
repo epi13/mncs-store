@@ -1,0 +1,287 @@
+mncs 0.19;
+
+// Gen-10 native persistent Store CLI (`mncs-store`).
+//
+// Commands (over `--grant-fs fs_root=<dir>`):
+//   put <ns> <serial>                     persist stdin payload under distinct logical (ns, serial)
+//   get <ns> <serial> [gen]               verify & emit payload bytes for (ns, serial) at head or snapshot gen
+//   verify                                cold-open full integrity verification of head, gen, and all chunks
+//   recover                               reconcile committed head and prune uncommitted tmps/gens
+//   pin <gen>                             durably pin generation against reclamation
+//   unpin <gen>                           remove generation pin
+//   reclaim                               reclaim unreachable unpinned old gens and unreachable chunks
+//   put-projection <tag> <cgen> <ogen> <verif> <status>
+//                                         persist canonical 132B store.projection.v1 (PJ v1) record
+//   get-projection <tag>                  read & validate canonical PJ v1 record
+//   status                                report committed head generation & binding count
+module store.app.cli.v1;
+
+use mncs.std.application.v1 as app;
+use mncs.std.byte_writer.v1 as bw;
+use mncs.std.decimal.v1 as dec;
+use mncs.std.sha256.v1 as sha256;
+use store.native_engine.v1 as eng;
+
+fn bytes_eq(a: [byte; up_to 1024], b: [byte; up_to 1024]) -> (result: bool) {
+    if a.len != b.len { return false; }
+    iterate i over a carrying eq: bool = true {
+        next eq = eq && a[i] == b[i];
+    }
+    return eq;
+}
+
+fn parse_u64_arg(arg: [byte; up_to 1024]) -> (result: u64) {
+    let st: dec.DecimalState = dec.parse_u64(arg);
+    if !dec.accepted(st) { return 999999999; }
+    return st.value;
+}
+
+fn put_hex32(w: bw.ByteWriter, h: [byte; 32]) -> (result: bw.ByteWriter) {
+    iterate i up_to 32 carrying out: bw.ByteWriter = w {
+        let hi: byte = eng.hex_nibble((h[i] as u64) / 16);
+        let lo: byte = eng.hex_nibble(h[i] as u64);
+        next out = bw.put(bw.put(out, hi), lo);
+    }
+    return out;
+}
+
+fn put_bool(w: bw.ByteWriter, v: bool) -> (result: bw.ByteWriter) {
+    if v { return bw.append(w, [116, 114, 117, 101]); }
+    return bw.append(w, [102, 97, 108, 115, 101]);
+}
+
+fn cmd_put(ctx: app.ApplicationContext) -> (result: app.ApplicationExit)
+    capability fs_root
+    effect fs_list authorized_by fs_root
+    effect fs_read authorized_by fs_root
+    effect fs_write authorized_by fs_root
+{
+    if ctx.argv.len < 3 {
+        return app.failure([117, 115, 97, 103, 101, 58, 32, 112, 117, 116, 32, 60, 110, 115, 62, 32, 60, 115, 101, 114, 105, 97, 108, 62, 10], 2);
+    }
+    let ns: u64 = parse_u64_arg(ctx.argv[1]);
+    let serial: u64 = parse_u64_arg(ctx.argv[2]);
+    if ns == 999999999 || serial == 999999999 {
+        return app.failure([112, 117, 116, 58, 32, 105, 110, 118, 97, 108, 105, 100, 32, 105, 100, 10], 2);
+    }
+    let r: eng.CommitReceipt = eng.put_object(ns as u32, serial, ctx.stdin);
+    let w0: bw.ByteWriter = bw.append(bw.open(), [123, 34, 111, 107, 34, 58]);
+    let w1: bw.ByteWriter = put_bool(w0, r.ok);
+    let w2: bw.ByteWriter = bw.append(w1, [44, 34, 103, 101, 110, 101, 114, 97, 116, 105, 111, 110, 34, 58]);
+    let w3: bw.ByteWriter = bw.put_u64(w2, r.generation);
+    let w4: bw.ByteWriter = bw.append(w3, [44, 34, 98, 105, 110, 100, 105, 110, 103, 115, 34, 58]);
+    let w5: bw.ByteWriter = bw.put_u64(w4, r.binding_count);
+    let w6: bw.ByteWriter = bw.append(w5, [44, 34, 114, 101, 117, 115, 101, 100, 95, 99, 104, 117, 110, 107, 34, 58]);
+    let w7: bw.ByteWriter = put_bool(w6, r.reused_chunk);
+    let w8: bw.ByteWriter = bw.append(w7, [44, 34, 115, 121, 110, 99, 95, 98, 97, 114, 114, 105, 101, 114, 115, 34, 58]);
+    let w9: bw.ByteWriter = bw.put_u64(w8, r.sync_barriers);
+    let w10: bw.ByteWriter = bw.append(w9, [44, 34, 99, 111, 110, 116, 101, 110, 116, 95, 104, 97, 115, 104, 34, 58, 34]);
+    let w11: bw.ByteWriter = put_hex32(w10, r.content_hash);
+    let w12: bw.ByteWriter = bw.append(w11, [34, 44, 34, 101, 114, 114, 111, 114, 95, 99, 111, 100, 101, 34, 58]);
+    let w13: bw.ByteWriter = bw.put_u64(w12, r.error_code);
+    let out: [byte; up_to 1024] = bw.finish(bw.append(w13, [125, 10]));
+    if !r.ok { return app.failure(out, 1); }
+    return app.success(out);
+}
+
+fn cmd_get(ctx: app.ApplicationContext) -> (result: app.ApplicationExit)
+    capability fs_root
+    effect fs_list authorized_by fs_root
+    effect fs_read authorized_by fs_root
+{
+    if ctx.argv.len < 3 {
+        return app.failure([117, 115, 97, 103, 101, 58, 32, 103, 101, 116, 32, 60, 110, 115, 62, 32, 60, 115, 101, 114, 105, 97, 108, 62, 32, 91, 103, 101, 110, 93, 10], 2);
+    }
+    let ns: u64 = parse_u64_arg(ctx.argv[1]);
+    let serial: u64 = parse_u64_arg(ctx.argv[2]);
+    let opt_gen: u64 = select(ctx.argv.len > 3, parse_u64_arg(ctx.argv[select(ctx.argv.len > 3, 3, 2)]), 0);
+    let r: eng.ReadResult = eng.get_object(ns as u32, serial, opt_gen);
+    if !r.ok {
+        let w0: bw.ByteWriter = bw.append(bw.open(), [123, 34, 111, 107, 34, 58, 102, 97, 108, 115, 101, 44, 34, 101, 114, 114, 111, 114, 95, 99, 111, 100, 101, 34, 58]);
+        let w1: bw.ByteWriter = bw.put_u64(w0, r.error_code);
+        return app.failure(bw.finish(bw.append(w1, [125, 10])), 1);
+    }
+    return app.success(r.payload);
+}
+
+fn cmd_verify() -> (result: app.ApplicationExit)
+    capability fs_root
+    effect fs_list authorized_by fs_root
+    effect fs_read authorized_by fs_root
+{
+    let v: eng.VerifyReport = eng.verify_store();
+    let w0: bw.ByteWriter = bw.append(bw.open(), [123, 34, 111, 107, 34, 58]);
+    let w1: bw.ByteWriter = put_bool(w0, v.ok);
+    let w2: bw.ByteWriter = bw.append(w1, [44, 34, 115, 116, 111, 114, 101, 95, 99, 108, 97, 115, 115, 34, 58]);
+    let w3: bw.ByteWriter = bw.put_u64(w2, v.store_class);
+    let w4: bw.ByteWriter = bw.append(w3, [44, 34, 103, 101, 110, 95, 99, 108, 97, 115, 115, 34, 58]);
+    let w5: bw.ByteWriter = bw.put_u64(w4, v.gen_class);
+    let w6: bw.ByteWriter = bw.append(w5, [44, 34, 103, 101, 110, 101, 114, 97, 116, 105, 111, 110, 34, 58]);
+    let w7: bw.ByteWriter = bw.put_u64(w6, v.generation);
+    let w8: bw.ByteWriter = bw.append(w7, [44, 34, 98, 105, 110, 100, 105, 110, 103, 115, 34, 58]);
+    let w9: bw.ByteWriter = bw.put_u64(w8, v.binding_count);
+    let w10: bw.ByteWriter = bw.append(w9, [44, 34, 118, 101, 114, 105, 102, 105, 101, 100, 95, 99, 104, 117, 110, 107, 115, 34, 58]);
+    let w11: bw.ByteWriter = bw.put_u64(w10, v.verified_chunks);
+    let w12: bw.ByteWriter = bw.append(w11, [44, 34, 111, 114, 112, 104, 97, 110, 95, 116, 109, 112, 115, 34, 58]);
+    let w13: bw.ByteWriter = bw.put_u64(w12, v.orphan_tmps);
+    let w14: bw.ByteWriter = bw.append(w13, [44, 34, 101, 114, 114, 111, 114, 95, 99, 111, 100, 101, 34, 58]);
+    let w15: bw.ByteWriter = bw.put_u64(w14, v.error_code);
+    let out: [byte; up_to 1024] = bw.finish(bw.append(w15, [125, 10]));
+    if !v.ok { return app.failure(out, 1); }
+    return app.success(out);
+}
+
+fn cmd_recover() -> (result: app.ApplicationExit)
+    capability fs_root
+    effect fs_list authorized_by fs_root
+    effect fs_read authorized_by fs_root
+    effect fs_write authorized_by fs_root
+{
+    let r: eng.RecoverReport = eng.recover_store();
+    let w0: bw.ByteWriter = bw.append(bw.open(), [123, 34, 111, 107, 34, 58]);
+    let w1: bw.ByteWriter = put_bool(w0, r.ok);
+    let w2: bw.ByteWriter = bw.append(w1, [44, 34, 100, 101, 99, 105, 115, 105, 111, 110, 34, 58]);
+    let w3: bw.ByteWriter = bw.put_u64(w2, r.decision);
+    let w4: bw.ByteWriter = bw.append(w3, [44, 34, 103, 101, 110, 101, 114, 97, 116, 105, 111, 110, 34, 58]);
+    let w5: bw.ByteWriter = bw.put_u64(w4, r.generation);
+    let w6: bw.ByteWriter = bw.append(w5, [44, 34, 114, 101, 109, 111, 118, 101, 100, 95, 116, 109, 112, 115, 34, 58]);
+    let w7: bw.ByteWriter = bw.put_u64(w6, r.removed_tmps);
+    let w8: bw.ByteWriter = bw.append(w7, [44, 34, 114, 101, 109, 111, 118, 101, 100, 95, 103, 101, 110, 115, 34, 58]);
+    let w9: bw.ByteWriter = bw.put_u64(w8, r.removed_uncommitted_gens);
+    let w10: bw.ByteWriter = bw.append(w9, [44, 34, 101, 114, 114, 111, 114, 95, 99, 111, 100, 101, 34, 58]);
+    let w11: bw.ByteWriter = bw.put_u64(w10, r.error_code);
+    let out: [byte; up_to 1024] = bw.finish(bw.append(w11, [125, 10]));
+    if !r.ok { return app.failure(out, 1); }
+    return app.success(out);
+}
+
+fn cmd_pin(ctx: app.ApplicationContext, do_pin: bool) -> (result: app.ApplicationExit)
+    capability fs_root
+    effect fs_list authorized_by fs_root
+    effect fs_read authorized_by fs_root
+    effect fs_write authorized_by fs_root
+{
+    if ctx.argv.len < 2 {
+        return app.failure([117, 115, 97, 103, 101, 58, 32, 112, 105, 110, 124, 117, 110, 112, 105, 110, 32, 60, 103, 101, 110, 62, 10], 2);
+    }
+    let gen: u64 = parse_u64_arg(ctx.argv[1]);
+    if do_pin {
+        let ok_p: bool = eng.pin_gen(gen);
+        let w0: bw.ByteWriter = bw.append(bw.open(), [123, 34, 111, 107, 34, 58]);
+        let w1: bw.ByteWriter = put_bool(w0, ok_p);
+        let w2: bw.ByteWriter = bw.append(w1, [44, 34, 103, 101, 110, 101, 114, 97, 116, 105, 111, 110, 34, 58]);
+        let w3: bw.ByteWriter = bw.put_u64(w2, gen);
+        let out_p: [byte; up_to 1024] = bw.finish(bw.append(w3, [125, 10]));
+        if !ok_p { return app.failure(out_p, 1); }
+        return app.success(out_p);
+    }
+    let ok: bool = eng.unpin_gen(gen);
+    let w0: bw.ByteWriter = bw.append(bw.open(), [123, 34, 111, 107, 34, 58]);
+    let w1: bw.ByteWriter = put_bool(w0, ok);
+    let w2: bw.ByteWriter = bw.append(w1, [44, 34, 103, 101, 110, 101, 114, 97, 116, 105, 111, 110, 34, 58]);
+    let w3: bw.ByteWriter = bw.put_u64(w2, gen);
+    let out: [byte; up_to 1024] = bw.finish(bw.append(w3, [125, 10]));
+    if !ok { return app.failure(out, 1); }
+    return app.success(out);
+}
+
+fn cmd_reclaim() -> (result: app.ApplicationExit)
+    capability fs_root
+    effect fs_list authorized_by fs_root
+    effect fs_read authorized_by fs_root
+    effect fs_write authorized_by fs_root
+{
+    let r: eng.ReclaimReport = eng.reclaim_store();
+    let w0: bw.ByteWriter = bw.append(bw.open(), [123, 34, 111, 107, 34, 58]);
+    let w1: bw.ByteWriter = put_bool(w0, r.ok);
+    let w2: bw.ByteWriter = bw.append(w1, [44, 34, 104, 101, 97, 100, 95, 103, 101, 110, 34, 58]);
+    let w3: bw.ByteWriter = bw.put_u64(w2, r.head_gen);
+    let w4: bw.ByteWriter = bw.append(w3, [44, 34, 100, 101, 108, 101, 116, 101, 100, 95, 103, 101, 110, 115, 34, 58]);
+    let w5: bw.ByteWriter = bw.put_u64(w4, r.deleted_gens);
+    let w6: bw.ByteWriter = bw.append(w5, [44, 34, 100, 101, 108, 101, 116, 101, 100, 95, 99, 104, 117, 110, 107, 115, 34, 58]);
+    let w7: bw.ByteWriter = bw.put_u64(w6, r.deleted_chunks);
+    let w8: bw.ByteWriter = bw.append(w7, [44, 34, 112, 114, 101, 115, 101, 114, 118, 101, 100, 95, 112, 105, 110, 110, 101, 100, 34, 58]);
+    let w9: bw.ByteWriter = bw.put_u64(w8, r.preserved_pinned);
+    let w10: bw.ByteWriter = bw.append(w9, [44, 34, 101, 114, 114, 111, 114, 95, 99, 111, 100, 101, 34, 58]);
+    let w11: bw.ByteWriter = bw.put_u64(w10, r.error_code);
+    let out: [byte; up_to 1024] = bw.finish(bw.append(w11, [125, 10]));
+    if !r.ok { return app.failure(out, 1); }
+    return app.success(out);
+}
+
+fn format_proj_json(r: eng.ProjReadResult) -> (result: [byte; up_to 1024]) {
+    let w0: bw.ByteWriter = bw.append(bw.open(), [123, 34, 111, 107, 34, 58]);
+    let w1: bw.ByteWriter = put_bool(w0, r.ok);
+    let w2: bw.ByteWriter = bw.append(w1, [44, 34, 105, 115, 95, 99, 117, 114, 114, 101, 110, 116, 34, 58]);
+    let w3: bw.ByteWriter = put_bool(w2, r.is_current);
+    let w4: bw.ByteWriter = bw.append(w3, [44, 34, 99, 97, 110, 111, 110, 105, 99, 97, 108, 95, 103, 101, 110, 34, 58]);
+    let w5: bw.ByteWriter = bw.put_u64(w4, r.canonical_gen);
+    let w6: bw.ByteWriter = bw.append(w5, [44, 34, 111, 98, 115, 101, 114, 118, 101, 100, 95, 103, 101, 110, 34, 58]);
+    let w7: bw.ByteWriter = bw.put_u64(w6, r.observed_gen);
+    let w8: bw.ByteWriter = bw.append(w7, [44, 34, 118, 101, 114, 105, 102, 105, 99, 97, 116, 105, 111, 110, 34, 58]);
+    let w9: bw.ByteWriter = bw.put_u64(w8, r.verification);
+    let w10: bw.ByteWriter = bw.append(w9, [44, 34, 115, 116, 97, 116, 117, 115, 34, 58]);
+    let w11: bw.ByteWriter = bw.put_u64(w10, r.status);
+    let w12: bw.ByteWriter = bw.append(w11, [44, 34, 101, 114, 114, 111, 114, 95, 99, 111, 100, 101, 34, 58]);
+    let w13: bw.ByteWriter = bw.put_u64(w12, r.error_code);
+    return bw.finish(bw.append(w13, [125, 10]));
+}
+
+fn cmd_put_projection(ctx: app.ApplicationContext) -> (result: app.ApplicationExit)
+    capability fs_root
+    effect fs_list authorized_by fs_root
+    effect fs_read authorized_by fs_root
+    effect fs_write authorized_by fs_root
+{
+    if ctx.argv.len < 6 {
+        return app.failure([117, 115, 97, 103, 101, 58, 32, 112, 117, 116, 45, 112, 114, 111, 106, 101, 99, 116, 105, 111, 110, 32, 60, 116, 97, 103, 62, 32, 60, 99, 103, 101, 110, 62, 32, 60, 111, 103, 101, 110, 62, 32, 60, 118, 101, 114, 105, 102, 62, 32, 60, 115, 116, 97, 116, 117, 115, 62, 10], 2);
+    }
+    let pid: [byte; 32] = sha256.digest_standard(ctx.argv[1]);
+    let cgen: u64 = parse_u64_arg(ctx.argv[2]);
+    let ogen: u64 = parse_u64_arg(ctx.argv[3]);
+    let verif: u64 = parse_u64_arg(ctx.argv[4]);
+    let st: u64 = parse_u64_arg(ctx.argv[5]);
+    let ev: [byte; 32] = select(ctx.stdin.len > 0, sha256.digest_standard(ctx.stdin), sha256.digest_standard(ctx.argv[1]));
+    let r: eng.ProjReadResult = eng.put_projection(pid, cgen, ogen, verif, st, ev, eng.zero32());
+    let out: [byte; up_to 1024] = format_proj_json(r);
+    if !r.ok { return app.failure(out, 1); }
+    return app.success(out);
+}
+
+fn cmd_get_projection(ctx: app.ApplicationContext) -> (result: app.ApplicationExit)
+    capability fs_root
+    effect fs_list authorized_by fs_root
+    effect fs_read authorized_by fs_root
+{
+    if ctx.argv.len < 2 {
+        return app.failure([117, 115, 97, 103, 101, 58, 32, 103, 101, 116, 45, 112, 114, 111, 106, 101, 99, 116, 105, 111, 110, 32, 60, 116, 97, 103, 62, 10], 2);
+    }
+    let pid: [byte; 32] = sha256.digest_standard(ctx.argv[1]);
+    let r: eng.ProjReadResult = eng.get_projection(pid);
+    let out: [byte; up_to 1024] = format_proj_json(r);
+    if !r.ok { return app.failure(out, 1); }
+    return app.success(out);
+}
+
+fn main(ctx: app.ApplicationContext) -> (result: app.ApplicationExit)
+    capability fs_root
+    effect fs_list authorized_by fs_root
+    effect fs_read authorized_by fs_root
+    effect fs_write authorized_by fs_root
+{
+    if ctx.argv.len < 1 {
+        return app.failure([117, 115, 97, 103, 101, 58, 32, 109, 110, 99, 115, 45, 115, 116, 111, 114, 101, 32, 60, 112, 117, 116, 124, 103, 101, 116, 124, 118, 101, 114, 105, 102, 121, 124, 114, 101, 99, 111, 118, 101, 114, 124, 112, 105, 110, 124, 117, 110, 112, 105, 110, 124, 114, 101, 99, 108, 97, 105, 109, 124, 112, 117, 116, 45, 112, 114, 111, 106, 101, 99, 116, 105, 111, 110, 124, 103, 101, 116, 45, 112, 114, 111, 106, 101, 99, 116, 105, 111, 110, 62, 10], 2);
+    }
+    let cmd: [byte; up_to 1024] = ctx.argv[0];
+    if bytes_eq(cmd, [112, 117, 116]) { return cmd_put(ctx); }
+    if bytes_eq(cmd, [103, 101, 116]) { return cmd_get(ctx); }
+    if bytes_eq(cmd, [118, 101, 114, 105, 102, 121]) { return cmd_verify(); }
+    if bytes_eq(cmd, [115, 116, 97, 116, 117, 115]) { return cmd_verify(); }
+    if bytes_eq(cmd, [114, 101, 99, 111, 118, 101, 114]) { return cmd_recover(); }
+    if bytes_eq(cmd, [112, 105, 110]) { return cmd_pin(ctx, true); }
+    if bytes_eq(cmd, [117, 110, 112, 105, 110]) { return cmd_pin(ctx, false); }
+    if bytes_eq(cmd, [114, 101, 99, 108, 97, 105, 109]) { return cmd_reclaim(); }
+    if bytes_eq(cmd, [112, 117, 116, 45, 112, 114, 111, 106, 101, 99, 116, 105, 111, 110]) { return cmd_put_projection(ctx); }
+    if bytes_eq(cmd, [103, 101, 116, 45, 112, 114, 111, 106, 101, 99, 116, 105, 111, 110]) { return cmd_get_projection(ctx); }
+    return app.failure([109, 110, 99, 115, 45, 115, 116, 111, 114, 101, 58, 32, 117, 110, 107, 110, 111, 119, 110, 32, 99, 111, 109, 109, 97, 110, 100, 10], 2);
+}
