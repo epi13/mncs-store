@@ -15,6 +15,7 @@ import os
 import stat
 import struct
 import time
+from array import array
 from collections import OrderedDict
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -308,6 +309,7 @@ class EmbeddedStore:
             self._commit_feed_generation: int | None = None
             self._commit_feed: bytes | None = None
             self._domain_index_generation: int | None = None
+            self._binding_generations: array | None = None
             self._domain_index: list[tuple[_Entry, bytes, bytes]] = []
             self._domain_entries_by_key: dict[tuple[bytes, bytes], _Entry] = {}
             self._domain_entries_by_schema: dict[bytes, list[tuple[_Entry, bytes]]] = {}
@@ -3869,6 +3871,70 @@ class EmbeddedStore:
         self._domain_index_generation = generation
         return self._domain_index
 
+    def _versioned_binding_names(self, count: int) -> set[str] | None:
+        if count > 64 and getattr(self, "_reclamation_reader", None) is None:
+            try:
+                with os.scandir(os.path.join(self._path_str, "bindings")) as it:
+                    return {de.name for de in it if "-" in de.name}
+            except OSError:
+                pass
+        return None
+
+    def open_writable_companion(self) -> tuple[EmbeddedStore, int | None]:
+        """Open a separate writer sharing this live reader's admitted session.
+
+        The caller must already have write authority and must close the writer
+        first. Recovery runs as on ordinary verify_on_open=False opens. Only
+        the returned generation, if any, permits reusing a derived directory.
+        Selected objects still undergo the usual binding and payload checks.
+        """
+        descriptor = self._lifetime_lock_fd
+        if self._closed or not self.read_only or self._maintenance or descriptor is None:
+            raise StoreError(StoreResultCode.DENIED, "expected a live read-only Store")
+        authority = os.fstat(descriptor)
+        if not os.path.samestat(authority, (self.path / "meta").lstat()):
+            raise StoreIntegrityError("Store authority changed before writer open")
+        writer = EmbeddedStore(self.path, session=self.session, verify_on_open=False)
+        try:
+            if (writer._lifetime_lock_fd is None
+                    or not os.path.samestat(authority, os.fstat(writer._lifetime_lock_fd))):
+                raise StoreIntegrityError("Store authority changed during writer open")
+            return writer, writer._revalidate_reader_index(self)
+        except BaseException:
+            writer.close()
+            raise
+
+    def _revalidate_reader_index(self, reader: EmbeddedStore) -> int | None:
+        generation = reader._domain_index_generation
+        stamps = reader._binding_generations
+        if (generation is None or stamps is None or len(stamps) != len(reader._domain_index)
+                or reader._generation_parts_cache_generation != generation
+                or reader._generation_parts_cache is None or self.current_generation != generation):
+            return None
+        # A head number alone proves neither an unchanged generation nor
+        # unchanged binding files. Never import payload or verification state.
+        if self._read_generation_parts(generation) != reader._generation_parts_cache:
+            raise StoreIntegrityError("Store generation changed during writer open")
+        self._known_versioned_bindings = self._versioned_binding_names(len(stamps))
+        try:
+            for (entry, schema, identity), stamp in zip(reader._domain_index, stamps):
+                if self._read_binding(entry.binding_id, entry.representation_root) != (
+                        schema, identity, entry.logical_id, entry.content_id,
+                        entry.representation_root, stamp):
+                    raise StoreIntegrityError("Store binding changed during writer open")
+        finally:
+            self._known_versioned_bindings = None
+        if self.current_generation != generation:
+            return None
+        # Keep mutable containers independent across future writer appends.
+        self._domain_index = reader._domain_index.copy()
+        self._domain_entries_by_key = reader._domain_entries_by_key.copy()
+        self._domain_entries_by_schema = {
+            schema: rows.copy() for schema, rows in reader._domain_entries_by_schema.items()
+        }
+        self._domain_index_generation = generation
+        return generation
+
     def _domain_binding_index(
         self, generation: int
     ) -> list[tuple[_Entry, bytes, bytes]]:
@@ -3892,18 +3958,11 @@ class EmbeddedStore:
                 for prev_entry, schema, identity in self._domain_index
             }
 
-        versioned_hint: set[str] | None = None
-        if (
-            prev_by_binding is None
-            and getattr(self, "_reclamation_reader", None) is None
-            and len(entries) > 64
-        ):
-            try:
-                with os.scandir(os.path.join(self._path_str, "bindings")) as it:
-                    versioned_hint = {de.name for de in it if "-" in de.name}
-            except OSError:
-                versioned_hint = None
-
+        versioned_hint = self._versioned_binding_names(len(entries)) if prev_by_binding is None else None
+        # On a cold reader retain just the publication stamp missing from
+        # each decoded binding tuple. Incremental views rebuild on promotion.
+        stamps = (array("Q") if self.read_only and prev_by_binding is None
+                  and self._generation_parts_cache_generation == generation else None)
         indexed: list[tuple[_Entry, bytes, bytes]] = []
         self._known_versioned_bindings = versioned_hint
         try:
@@ -3925,10 +3984,14 @@ class EmbeddedStore:
                 if binding_generation > generation:
                     raise StoreIntegrityError("Store binding points into a future generation")
                 indexed.append((entry, schema, identity))
+                if stamps is not None:
+                    stamps.append(binding_generation)
         finally:
             self._known_versioned_bindings = None
 
-        return self._set_domain_index(generation, tuple(indexed))
+        result = self._set_domain_index(generation, tuple(indexed))
+        self._binding_generations = stamps
+        return result
 
     def _advance_domain_binding_index(
         self,

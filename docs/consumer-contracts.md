@@ -111,3 +111,22 @@ Keep the generation fixed while paging. Binding observations verify metadata
 only. Read the object before trusting its payload. Use the embedded API for
 writes, large objects or retained sessions. Substrate availability alone
 does not authorize Store access or demonstrate a working compiler pair.
+
+### Reusing an admitted session for a writer
+
+A caller with separate write authority may use
+`writer, generation = reader.open_writable_companion()` on an open,
+read-only EmbeddedStore. Close the writer before closing its reader.
+The reader remains read-only. The writer runs normal writable recovery
+with eager payload scrubbing disabled. Use the separate full verification
+operation when an exhaustive payload check is required.
+
+A returned integer identifies the only generation eligible for reuse of
+a directory derived from the reader's verified domain bindings. Check the
+generation on every subsequent lookup. The writer checks the same Store
+meta inode, compares the complete decoded generation and rereads each
+binding, including its publication stamp. A changed head or absent full
+index returns a writer and `None`, requiring normal lookup. Contradictory
+records fail closed. Mutable lookup containers are independent. Selected
+objects still undergo the usual verification. No write permission,
+payload validation result or publication decision is transferred.

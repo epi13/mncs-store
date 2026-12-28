@@ -1643,3 +1643,112 @@ def test_recovery_filters_stage_names_before_metadata_probes(
         assert directory.is_dir()
         for path in (ordinary, other, hidden):
             assert path.read_bytes() == b"test"
+
+
+def _companion_fixture(path: Path) -> EmbeddedStore:
+    with EmbeddedStore(path, session=_session()) as writer:
+        writer.put_bound_object(domain_schema=b"companion", domain_identity=b"target",
+                                descriptor=b"test", payload=b"first", expected_generation=0)
+    owner = EmbeddedStore(path, session=_session(), read_only=True)
+    assert owner.domain_bindings_at(1) == ((b"companion", b"target"),)
+    return owner
+
+
+def test_companion_validates_again_without_rebuilding_and_keeps_reader_isolated(tmp_path, monkeypatch):
+    with _companion_fixture(tmp_path) as owner:
+        seen = []
+        read = EmbeddedStore._read_binding
+
+        def observed(store, *args, **kwargs):
+            seen.append(store)
+            return read(store, *args, **kwargs)
+
+        monkeypatch.setattr(EmbeddedStore, "_read_binding", observed)
+        writer, generation = owner.open_writable_companion()
+        with writer:
+            assert generation == 1 and seen == [writer]
+            assert writer.session is owner.session and not writer.read_only and owner.read_only
+            assert writer.domain_bindings_at(1) == owner.domain_bindings_at(1)
+            assert seen == [writer]
+            writer.put_bound_object(domain_schema=b"companion", domain_identity=b"second",
+                                    descriptor=b"test", payload=b"more", expected_generation=1)
+            assert len(writer.domain_bindings_at(2)) == 2
+            assert len(owner.domain_bindings_at(1)) == 1
+            assert len(owner._domain_entries_by_schema[b"companion"]) == 1
+            assert len(owner._domain_entries_by_key) == 1
+        assert owner.get_bound_object(b"companion", b"target").payload == b"first"
+
+
+def test_companion_drops_hint_on_concurrent_publication(tmp_path):
+    with _companion_fixture(tmp_path) as owner:
+        with EmbeddedStore(tmp_path, session=_session()) as other:
+            other.put_bound_object(domain_schema=b"companion", domain_identity=b"second",
+                                   descriptor=b"test", payload=b"more", expected_generation=1)
+        writer, generation = owner.open_writable_companion()
+        with writer:
+            assert generation is None
+            assert len(writer.domain_bindings_at(2)) == 2
+
+
+@pytest.mark.parametrize("damage", ["identity", "generation", "truncated", "missing"])
+def test_companion_rejects_changed_binding(tmp_path, damage):
+    with _companion_fixture(tmp_path) as owner:
+        path = next((tmp_path / "bindings").glob("*.bind"))
+        raw = path.read_bytes()
+        if damage == "missing":
+            path.unlink()
+        elif damage == "identity":
+            path.write_bytes(raw.replace(b"target", b"forged"))
+        elif damage == "generation":
+            path.write_bytes(raw[:-8] + bytes(8))
+        else:
+            path.write_bytes(raw[:-1])
+        with pytest.raises((StoreIntegrityError, FileNotFoundError)):
+            owner.open_writable_companion()
+
+
+def test_companion_refuses_replaced_store_and_invalid_lifetime(tmp_path):
+    with _companion_fixture(tmp_path) as owner:
+        meta = tmp_path / "meta"
+        meta.rename(tmp_path / "old-meta")
+        meta.write_bytes((tmp_path / "old-meta").read_bytes())
+        with pytest.raises(StoreError):
+            owner.open_writable_companion()
+    with pytest.raises(StoreError):
+        owner.open_writable_companion()
+    with EmbeddedStore(tmp_path, session=_session()) as writer:
+        with pytest.raises(StoreError):
+            writer.open_writable_companion()
+
+
+def test_companion_does_not_transfer_payload_verification(tmp_path):
+    with _companion_fixture(tmp_path) as owner:
+        next((tmp_path / "chunks").iterdir()).write_bytes(b"corrupt")
+        writer, generation = owner.open_writable_companion()
+        with writer:
+            assert generation == 1
+            with pytest.raises(StoreIntegrityError):
+                writer.get_bound_object(b"companion", b"target")
+
+
+def test_companion_checks_generation_even_when_head_number_matches(tmp_path):
+    with _companion_fixture(tmp_path) as owner:
+        generation = tmp_path / "generations" / f"{1:016x}"
+        raw = generation.read_bytes()
+        content = owner._domain_index[0][0].content_id
+        assert content in raw
+        generation.write_bytes(raw.replace(content, bytes(len(content))))
+        with pytest.raises(StoreIntegrityError):
+            owner.open_writable_companion()
+
+
+def test_companion_without_cold_index_still_recovers_and_loads_normally(tmp_path):
+    with _companion_fixture(tmp_path):
+        pass
+    with EmbeddedStore(tmp_path, session=_session(), read_only=True) as owner:
+        stale = tmp_path / "staging" / ".interrupted.stage"
+        stale.write_bytes(b"discard")
+        writer, generation = owner.open_writable_companion()
+        with writer:
+            assert generation is None and not stale.exists()
+            assert writer.domain_bindings_at(1) == ((b"companion", b"target"),)
