@@ -1528,13 +1528,15 @@ class EmbeddedStore:
         for directory in directories:
             if not directory.is_dir():
                 continue
-            for child in directory.iterdir():
-                if (
-                    child.is_file()
-                    and child.name.startswith(".")
-                    and child.name.endswith(".stage")
-                ):
-                    child.unlink(missing_ok=True)
+            # Recovery runs under the publication lock. Stream the directory
+            # and restrict Path construction and stat calls to stage candidates.
+            with os.scandir(directory) as children:
+                for entry in children:
+                    if not (entry.name.startswith(".") and entry.name.endswith(".stage")):
+                        continue
+                    child = directory / entry.name
+                    if child.is_file():
+                        child.unlink(missing_ok=True)
 
     def _cleanup_uncommitted_generation(
         self, old: int, new: int, candidate_raw: bytes | None

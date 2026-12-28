@@ -1616,3 +1616,30 @@ def test_environment_sized_generation_reuses_parts_and_evicts_at_limit(
         store._cache_generation_parts(8, [item] * 195738, (), ())
         assert store._generation_parts_cache_generation is None
         assert store._generation_parts_cache is None
+
+
+def test_recovery_filters_stage_names_before_metadata_probes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    with EmbeddedStore(tmp_path, session=_session(), verify_on_open=False) as store:
+        chunks = tmp_path / "chunks"
+        ordinary = chunks / "live.chunk"
+        other = chunks / "generation.stage"
+        hidden = chunks / ".keep"
+        staged = chunks / ".orphan.stage"
+        directory = chunks / ".keep.stage"
+        directory.mkdir()
+        for path in (ordinary, other, hidden, staged):
+            path.write_bytes(b"test")
+        original = Path.is_file
+
+        def guarded(path: Path) -> bool:
+            assert path not in (ordinary, other, hidden), "unrelated metadata probe"
+            return original(path)
+
+        monkeypatch.setattr(Path, "is_file", guarded)
+        store._sweep_stage_files()
+        assert not staged.exists()
+        assert directory.is_dir()
+        for path in (ordinary, other, hidden):
+            assert path.read_bytes() == b"test"
