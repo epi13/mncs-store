@@ -1587,3 +1587,32 @@ def test_binding_id_cache_is_bounded(tmp_path: Path, monkeypatch: pytest.MonkeyP
         for i in range(6):
             store._binding_id(b"bound/1", f"k-{i}".encode())
         assert len(store._binding_id_cache) == 4
+
+
+def test_environment_sized_generation_reuses_parts_and_evicts_at_limit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A full entry's repeated reads must not decode the same large head."""
+    from mncs_store import embedded
+
+    with EmbeddedStore(tmp_path, session=_session(), verify_on_open=False) as store:
+        # Repeat an immutable entry reference to exercise accounting without
+        # allocating a production-sized Store in the unit suite.
+        item = embedded._Entry(b"x" * 12, b"a" * 32, b"b" * 32, b"c" * 32, 0, 1)
+        entries = [item] * 195737
+        store._cache_generation_parts(7, entries, (), ())
+        entries.clear()
+        first, _, _ = store._read_generation_parts(7)
+        assert len(first) == 195737
+        first.clear()
+        assert len(store._read_generation_parts(7)[0]) == 195737
+        assert store._generation_parts_cache_generation == 7
+        # An extension across the cap must drop the derived cache. A fresh
+        # load above the same bound must also leave no resident generation.
+        monkeypatch.setattr(embedded, "GENERATION_PARTS_CACHE_MAX_BYTES",
+                            embedded.GENERATION_HEADER.size + 195737 * embedded.GENERATION_ENTRY.size)
+        store._extend_generation_parts_cache(7, 8, [item], (), ())
+        assert store._generation_parts_cache is None
+        store._cache_generation_parts(8, [item] * 195738, (), ())
+        assert store._generation_parts_cache_generation is None
+        assert store._generation_parts_cache is None

@@ -63,7 +63,11 @@ MANIFEST_V3 = struct.Struct(">2sBBQIQI32s32s32s32s12s32s32s")
 GENERATION_HEADER = struct.Struct(">2sBBQIII")
 GENERATION_DELTA_HEADER = struct.Struct(">2sBBQQIII")
 GENERATION_ENTRY = struct.Struct(">12s32s32s32sQQ")
-GENERATION_PARTS_CACHE_MAX_BYTES = 16 * 1024 * 1024
+# Keep one decoded generation through a typical Environment session. The
+# 195k-entry head exceeds 23 MiB encoded. Re-reading it for every operation
+# creates duplicate object graphs alongside the resident binding index.
+# This is a bound on encoded input size, not on the Python heap.
+GENERATION_PARTS_CACHE_MAX_BYTES = 32 * 1024 * 1024
 _BINDING_ID_CACHE_MAX = 16_384
 BINDING_HEADER = struct.Struct(">2sBBII")
 JOURNAL = struct.Struct(">2sBBQQ32s")
