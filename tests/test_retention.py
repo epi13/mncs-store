@@ -382,7 +382,9 @@ def test_environment_snapshots_events_checkpoints_handoffs_and_binding_cache(
         ).strip()
     )
     projects = common.parent.parent
-    environment_root = projects / "mncs-environment"
+    environment_root = Path(os.environ.get("MNCS_ENVIRONMENT_ROOT", projects / "mncs-environment"))
+    if "MNCS_ENVIRONMENT_ROOT" in os.environ:
+        assert (Path(os.environ["MNCS_ENVIRONMENT_ROOT"]) / "mncs_env/session_store.py").is_file()
     if not environment_root.is_dir():
         pytest.skip("sibling Environment consumer is unavailable")
     monkeypatch.syspath_prepend(str(environment_root))

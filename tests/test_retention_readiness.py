@@ -66,7 +66,9 @@ def _sibling_environment_root() -> Path | None:
             text=True,
         ).strip()
     )
-    candidate = common.parent.parent / "mncs-environment"
+    candidate = Path(os.environ.get("MNCS_ENVIRONMENT_ROOT", common.parent.parent / "mncs-environment"))
+    if "MNCS_ENVIRONMENT_ROOT" in os.environ:
+        assert (Path(os.environ["MNCS_ENVIRONMENT_ROOT"]) / "mncs_env/session_store.py").is_file()
     return candidate if (candidate / "mncs_env" / "session_store.py").is_file() else None
 
 

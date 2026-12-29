@@ -8,13 +8,15 @@ bounded staging, locking, fsync, atomic replacement, and directory sync.
 
 from __future__ import annotations
 
+from .filesystem import lock_file, open_no_follow
+
 import errno
-import fcntl
 import json
 import os
 import stat
 import struct
 import time
+import threading
 from array import array
 from collections import OrderedDict
 from contextlib import contextmanager
@@ -206,14 +208,52 @@ class MaterializedView:
         return self.satisfied and self.latency_permitted
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True, slots=True, init=False)
 class _Entry:
-    logical_id: bytes
-    binding_id: bytes
-    representation_root: bytes
-    content_id: bytes
-    total_length: int
-    ordinal: int
+    """Keep the canonical fixed-size row packed until a field is requested."""
+
+    _row: bytes
+
+    def __init__(self, logical_id: bytes, binding_id: bytes, representation_root: bytes,
+                 content_id: bytes, total_length: int, ordinal: int) -> None:
+        if tuple(map(len, (logical_id, binding_id, representation_root, content_id))) != (12, 32, 32, 32):
+            raise StoreIntegrityError("Store generation entry has invalid identity widths")
+        object.__setattr__(self, "_row", GENERATION_ENTRY.pack(
+            logical_id, binding_id, representation_root, content_id, total_length, ordinal))
+
+    @classmethod
+    def from_record(cls, raw: bytes, offset: int) -> _Entry:
+        # The caller has already checked the exact table and tail sizes.
+        row = raw[offset:offset + GENERATION_ENTRY.size]
+        if len(row) != GENERATION_ENTRY.size:
+            raise StoreIntegrityError("Store generation entry is truncated")
+        entry = object.__new__(cls)
+        object.__setattr__(entry, "_row", row)
+        return entry
+
+    @property
+    def logical_id(self) -> bytes:
+        return self._row[:12]
+
+    @property
+    def binding_id(self) -> bytes:
+        return self._row[12:44]
+
+    @property
+    def representation_root(self) -> bytes:
+        return self._row[44:76]
+
+    @property
+    def content_id(self) -> bytes:
+        return self._row[76:108]
+
+    @property
+    def total_length(self) -> int:
+        return struct.unpack_from(">Q", self._row, 108)[0]
+
+    @property
+    def ordinal(self) -> int:
+        return struct.unpack_from(">Q", self._row, 116)[0]
 
 
 def _sync_directory(path: Path) -> None:
@@ -278,7 +318,13 @@ class EmbeddedStore:
         if session is not None and command_executor is not None:
             raise ValueError("provide either a Store session or a command executor, not both")
         self.path = Path(path).expanduser().resolve()
-        self.session = session or StoreSession(command_executor=command_executor)
+        self._session_lock = threading.Lock()
+        self._session = session
+        # A scoped compiler/runner must be admitted before its owner restores
+        # the process environment. Only the default reader can defer admission.
+        if session is None and (not read_only or command_executor is not None
+                                or self._explicit_runtime()):
+            self._session = StoreSession(command_executor=command_executor)
         self._owns_session = session is None
         self._failpoint = failpoint
         self._closed = False
@@ -312,7 +358,7 @@ class EmbeddedStore:
             self._binding_generations: array | None = None
             self._domain_index: list[tuple[_Entry, bytes, bytes]] = []
             self._domain_entries_by_key: dict[tuple[bytes, bytes], _Entry] = {}
-            self._domain_entries_by_schema: dict[bytes, list[tuple[_Entry, bytes]]] = {}
+            self._domain_entries_by_schema: dict[bytes, list[tuple[_Entry, bytes, bytes]]] = {}
             self._entry_index_generation: int | None = None
             self._entries_by_binding: dict[bytes, _Entry] = {}
             # A single exact-generation metadata view avoids reparsing an
@@ -362,13 +408,12 @@ class EmbeddedStore:
     # ---- platform boundary -------------------------------------------
 
     def _lock_lifetime(self) -> None:
-        descriptor = os.open(self.path / "meta", os.O_RDONLY | os.O_NOFOLLOW)
+        descriptor = open_no_follow(self.path / "meta", os.O_RDONLY)
         try:
             if not stat.S_ISREG(os.fstat(descriptor).st_mode):
                 raise StoreIntegrityError("Store meta is not a regular file")
-            mode = fcntl.LOCK_EX if self._maintenance else fcntl.LOCK_SH
             try:
-                fcntl.flock(descriptor, mode | fcntl.LOCK_NB)
+                lock_file(descriptor, exclusive=self._maintenance, nonblocking=True)
             except BlockingIOError as exc:
                 raise StoreError(
                     StoreResultCode.DENIED,
@@ -448,15 +493,14 @@ class EmbeddedStore:
         if self.read_only:
             raise StoreError(StoreResultCode.DENIED, "Store is read-only; mutation and recovery are forbidden")
         lock_path = self.path / "publication.lock"
-        descriptor = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+        descriptor = open_no_follow(lock_path, os.O_CREAT | os.O_RDWR)
         try:
             try:
-                fcntl.flock(descriptor, fcntl.LOCK_EX | (fcntl.LOCK_NB if nonblocking else 0))
+                lock_file(descriptor, exclusive=True, nonblocking=nonblocking)
             except BlockingIOError as exc:
                 raise _ReclamationIncomplete("publication is busy; defer maintenance") from exc
             yield
         finally:
-            fcntl.flock(descriptor, fcntl.LOCK_UN)
             os.close(descriptor)
 
     def _trip(self, name: str) -> None:
@@ -515,12 +559,36 @@ class EmbeddedStore:
 
     # ---- native semantic boundary ------------------------------------
 
+    @staticmethod
+    def _explicit_runtime() -> bool:
+        return any(name in os.environ for name in (
+            "MNCS_STORE_ARTIFACT", "MNCS_STORE_ROOT", "MNCS_LANGUAGE_ROOT",
+            "MNCS_BIN", "MNCS_EMBED_LIB", "MNCS_LIBRARY_PATH", "MNCS_STDLIB_ROOT",
+            "MNCS_STDLIB_BUNDLE", "MNCS_PROFILE", "MNCS_COMPILER_PROFILE",
+            "MNCS_TARGET_PROFILE", "MNCS_BACKEND_CONFIG",
+        ))
+
+    @property
+    def session(self) -> StoreSession:
+        with self._session_lock:
+            if self._closed:
+                raise StoreError(StoreResultCode.DENIED, "Store is closed")
+            if self._session is None:
+                if self._explicit_runtime():
+                    raise StoreError(StoreResultCode.DENIED, "Store runtime changed before admission")
+                self._session = StoreSession()
+            return self._session
+
     def _hash(self, value: bytes) -> bytes:
         return self.session.sha256(value)
 
     def _verify_digest(self, value: bytes) -> bytes:
         """Use Store's optimized canonical digest path for resident read data."""
 
+        # Identical static read-side verifier, without loading the application
+        # merely to look up a static method. Respect injected implementations.
+        if self._session is None and not self._closed:
+            return StoreSession.sha256_buffer(value)
         fast_hash = getattr(self.session, "sha256_buffer", None)
         return bytes(fast_hash(value)) if callable(fast_hash) else self._hash(value)
 
@@ -1035,9 +1103,8 @@ class EmbeddedStore:
         seen: set[bytes] = set()
         offset = GENERATION_HEADER.size
         for _ in range(count):
-            values = GENERATION_ENTRY.unpack_from(raw, offset)
+            entry = _Entry.from_record(raw, offset)
             offset += GENERATION_ENTRY.size
-            entry = _Entry(*values)
             if entry.logical_id in seen:
                 raise StoreIntegrityError("Store generation repeats a logical object")
             seen.add(entry.logical_id)
@@ -1080,7 +1147,7 @@ class EmbeddedStore:
         seen: set[bytes] = set()
         offset = GENERATION_DELTA_HEADER.size
         for _ in range(count):
-            entry = _Entry(*GENERATION_ENTRY.unpack_from(raw, offset))
+            entry = _Entry.from_record(raw, offset)
             offset += GENERATION_ENTRY.size
             if entry.logical_id in seen:
                 raise StoreIntegrityError("Store generation delta repeats a logical object")
@@ -3858,13 +3925,14 @@ class EmbeddedStore:
         indexed: tuple[tuple[_Entry, bytes, bytes], ...],
     ) -> list[tuple[_Entry, bytes, bytes]]:
         by_key: dict[tuple[bytes, bytes], _Entry] = {}
-        by_schema_list: dict[bytes, list[tuple[_Entry, bytes]]] = {}
-        for entry, schema, identity in indexed:
+        by_schema_list: dict[bytes, list[tuple[_Entry, bytes, bytes]]] = {}
+        for row in indexed:
+            entry, schema, identity = row
             key = (schema, identity)
             if key in by_key:
                 raise StoreIntegrityError("Store generation repeats a domain binding")
             by_key[key] = entry
-            by_schema_list.setdefault(schema, []).append((entry, identity))
+            by_schema_list.setdefault(schema, []).append(row)
         self._domain_index = list(indexed)
         self._domain_entries_by_key = by_key
         self._domain_entries_by_schema = by_schema_list
@@ -3964,6 +4032,7 @@ class EmbeddedStore:
         stamps = (array("Q") if self.read_only and prev_by_binding is None
                   and self._generation_parts_cache_generation == generation else None)
         indexed: list[tuple[_Entry, bytes, bytes]] = []
+        schemas: dict[bytes, bytes] = {}
         self._known_versioned_bindings = versioned_hint
         try:
             for entry in entries:
@@ -3983,6 +4052,8 @@ class EmbeddedStore:
                     raise StoreIntegrityError("Store binding does not match generation entry")
                 if binding_generation > generation:
                     raise StoreIntegrityError("Store binding points into a future generation")
+                if len(schemas) < 256:
+                    schema = schemas.setdefault(schema, schema)
                 indexed.append((entry, schema, identity))
                 if stamps is not None:
                     stamps.append(binding_generation)
@@ -4022,10 +4093,11 @@ class EmbeddedStore:
                 or any(key in by_key for key in addition_keys)):
             raise StoreIntegrityError("Store generation repeats a domain binding")
 
-        for entry, schema, identity in additions:
+        for row in additions:
+            entry, schema, identity = row
             by_key[(schema, identity)] = entry
-            by_schema.setdefault(schema, []).append((entry, identity))
-            previous_index.append((entry, schema, identity))
+            by_schema.setdefault(schema, []).append(row)
+            previous_index.append(row)
         self._domain_index_generation = generation
 
     def find_bound_objects(
@@ -4055,7 +4127,7 @@ class EmbeddedStore:
 
         self._domain_binding_index(selected_generation)
         found: list[StoredObject] = []
-        for entry, identity in self._domain_entries_by_schema.get(schema_prefix, ()):
+        for entry, _, identity in self._domain_entries_by_schema.get(schema_prefix, ()):
             if not identity.startswith(identity_prefix):
                 continue
             found.append(
@@ -4518,7 +4590,7 @@ class EmbeddedStore:
             audit_path = Path(audit_path).absolute()
             if audit_path.resolve().is_relative_to(self.path):
                 raise StoreError(StoreResultCode.DENIED, "audit must live outside the reclaimed Store")
-            fd = os.open(audit_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+            fd = open_no_follow(audit_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
             def audit(value: object) -> None:
                 data = memoryview(json.dumps(value, sort_keys=True).encode() + b"\n")
                 while data:
@@ -4610,11 +4682,14 @@ class EmbeddedStore:
         )
 
     def close(self) -> None:
-        if self._closed:
-            return
+        with self._session_lock:
+            if self._closed:
+                return
+            self._closed = True
+            session, self._session = self._session, None
         try:
-            if self._owns_session:
-                self.session.close()
+            if self._owns_session and session is not None:
+                session.close()
         finally:
             dir_fds = getattr(self, "_dir_fds", None)
             if dir_fds:
@@ -4631,7 +4706,15 @@ class EmbeddedStore:
             self._lifetime_lock_fd = None
             if descriptor is not None:
                 os.close(descriptor)
-            self._closed = True
+            self._invalidate_generation_parts_cache()
+            self._invalidate_projection()
+            self._domain_index_generation = self._entry_index_generation = None
+            self._domain_index = []
+            self._domain_entries_by_key = {}
+            self._domain_entries_by_schema = {}
+            self._binding_generations = None
+            self._entries_by_binding = {}
+            self._entry_logical_ids = set()
 
     def __del__(self) -> None:
         try:

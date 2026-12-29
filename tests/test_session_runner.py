@@ -98,13 +98,10 @@ def test_large_resident_digest_needs_no_temporary_file(monkeypatch) -> None:
     assert session.sha256(payload) == hashlib.sha256(payload).digest()
 
 
-def test_read_side_integrity_keeps_optimized_host_hash_for_resident_buffers() -> None:
+def test_read_side_integrity_keeps_optimized_host_hash_for_resident_buffers(tmp_path) -> None:
     payload = bytes(range(56))
     large_payload = bytes(range(256)) * 5
-    store = object.__new__(EmbeddedStore)
-
-    with StoreSession() as session:
-        store.session = session
+    with StoreSession() as session, EmbeddedStore(tmp_path, session=session) as store:
         before_native = session.call_count
         assert store._verify_digest(payload) == hashlib.sha256(payload).digest()
         assert store._verify_digest(large_payload) == hashlib.sha256(large_payload).digest()

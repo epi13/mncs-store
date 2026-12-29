@@ -1,10 +1,11 @@
 """Retention mechanics for disposable compiled Store artifacts, not Store data."""
 from __future__ import annotations
 
+from .filesystem import lock_file, open_no_follow
+
 import argparse
 from contextlib import contextmanager
 from dataclasses import dataclass
-import fcntl
 import json
 import os
 from pathlib import Path
@@ -42,9 +43,9 @@ class Limits:
 @contextmanager
 def lease(root: Path, *, exclusive: bool) -> Iterator[None]:
     root.mkdir(parents=True, exist_ok=True)
-    descriptor = os.open(root / ".retention.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    descriptor = open_no_follow(root / ".retention.lock", os.O_CREAT | os.O_RDWR)
     try:
-        fcntl.flock(descriptor, fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH)
+        lock_file(descriptor, exclusive=exclusive)
         yield
     finally:
         os.close(descriptor)

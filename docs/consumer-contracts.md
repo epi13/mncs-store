@@ -130,3 +130,27 @@ index returns a writer and `None`, requiring normal lookup. Contradictory
 records fail closed. Mutable lookup containers are independent. Selected
 objects still undergo the usual verification. No write permission,
 payload validation result or publication decision is transferred.
+
+## Reader residency and admission
+
+An ordinary unconfigured read-only handle validates the generation at open.
+It retains fixed-width generation rows in their existing wire representation.
+The first binding enumeration validates the bindings and builds the lookup
+tables. The schema and ordinal tables refer to the same immutable rows.
+A full enumeration still scales with the number of committed bindings.
+
+The existing static digest verifier can check a selected payload without
+opening a VM session. Typed records, native calls, provenance requests and
+writer promotion still require admission. A supplied runtime, executor or
+session binds at construction. Introducing a toolchain override between a
+default open and first admission fails closed. Close releases the reader's
+indexes and owned VM handle. Keep a reader alive until its companion closes.
+
+POSIX uses no-follow opens and flock. Windows checks the opened handle for
+reparse points, denies delete sharing and locks one byte at offset 2^32
+outside the metadata. Every cooperating client must use the same guard.
+This process-crash coverage does not certify hardware power-loss durability.
+
+For isolated Environment backup and replay tests, set MNCS_ENVIRONMENT_ROOT
+to the selected operational checkout containing mncs_env/session_store.py.
+A native-only sibling does not supply the embedded compatibility consumer.

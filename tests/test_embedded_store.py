@@ -8,10 +8,11 @@ SHA oracle live in ``measure_embedded_store.py`` and the Store native corpus.
 from __future__ import annotations
 
 import hashlib
-import multiprocessing
+import subprocess
+import sys
+import os
 import struct
 from pathlib import Path
-from queue import Empty
 
 import pytest
 
@@ -152,8 +153,14 @@ def _commit(path: Path, identity: bytes, payload: bytes, *, expected: int = 0) -
         ).code.value
 
 
-def _race_worker(path_text: str, index: int, output) -> None:
-    output.put(_commit(Path(path_text), f"race-{index}".encode(), bytes([index]) * 97))
+def _worker_command(*args):
+    # A fresh interpreter avoids inheriting the Store and re-importing the
+    # Fabric pytest launcher as the multiprocessing main module on Windows.
+    return [sys.executable, str(Path(__file__).resolve()), *args]
+
+
+def _worker_env():
+    return {**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[1] / "python")}
 
 
 def test_large_object_uses_bounded_tree_geometry(tmp_path: Path) -> None:
@@ -947,23 +954,22 @@ def test_batch_fault_points_recover_old_or_new(tmp_path: Path, failpoint: str) -
 def test_real_processes_allow_one_expected_generation_commit(tmp_path: Path) -> None:
     with EmbeddedStore(tmp_path, session=_session()):
         pass
-    context = multiprocessing.get_context("fork")
-    output = context.Queue()
     processes = [
-        context.Process(target=_race_worker, args=(str(tmp_path), index, output))
+        subprocess.Popen(_worker_command("race", str(tmp_path), str(index)),
+                         env=_worker_env(), stdout=subprocess.PIPE, text=True)
         for index in range(2)
     ]
-    for process in processes:
-        process.start()
-    for process in processes:
-        process.join(timeout=30)
-        assert process.exitcode == 0
     results = []
-    for _ in processes:
-        try:
-            results.append(output.get(timeout=2))
-        except Empty as exc:
-            raise AssertionError("race worker did not return a typed result") from exc
+    try:
+        for process in processes:
+            stdout, _ = process.communicate(timeout=30)
+            assert process.returncode == 0
+            results.append(stdout.strip())
+    finally:
+        for process in processes:
+            if process.poll() is None:
+                process.kill()
+                process.wait()
     assert sorted(results) == ["COMMITTED", "STALE_GENERATION"]
     with EmbeddedStore(tmp_path, session=_session()) as reopened:
         assert reopened.current_generation == 1
@@ -1387,14 +1393,11 @@ def test_abrupt_subprocess_kill_across_transaction_lifecycle(
             expected_generation=0,
         ).committed
 
-    context = multiprocessing.get_context("fork")
-    proc = context.Process(
-        target=_abrupt_kill_worker,
-        args=(str(tmp_path), failpoint, f"killed-{failpoint}"),
+    proc = subprocess.run(
+        _worker_command("crash", str(tmp_path), failpoint, f"killed-{failpoint}"),
+        env=_worker_env(), timeout=30,
     )
-    proc.start()
-    proc.join(timeout=30)
-    assert proc.exitcode == 137
+    assert proc.returncode == 137
 
     with EmbeddedStore(tmp_path, session=_session()) as recovered:
         assert recovered.current_generation in {1, 2}
@@ -1710,10 +1713,17 @@ def test_companion_rejects_changed_binding(tmp_path, damage):
 def test_companion_refuses_replaced_store_and_invalid_lifetime(tmp_path):
     with _companion_fixture(tmp_path) as owner:
         meta = tmp_path / "meta"
-        meta.rename(tmp_path / "old-meta")
-        meta.write_bytes((tmp_path / "old-meta").read_bytes())
-        with pytest.raises(StoreError):
-            owner.open_writable_companion()
+        if os.name == "nt":
+            # The lifetime handle denies FILE_SHARE_DELETE on Windows.
+            with pytest.raises(PermissionError) as refused:
+                meta.rename(tmp_path / "old-meta")
+            assert refused.value.winerror == 32
+            assert meta.is_file() and not (tmp_path / "old-meta").exists()
+        else:
+            meta.rename(tmp_path / "old-meta")
+            meta.write_bytes((tmp_path / "old-meta").read_bytes())
+            with pytest.raises(StoreError):
+                owner.open_writable_companion()
     with pytest.raises(StoreError):
         owner.open_writable_companion()
     with EmbeddedStore(tmp_path, session=_session()) as writer:
@@ -1752,3 +1762,81 @@ def test_companion_without_cold_index_still_recovers_and_loads_normally(tmp_path
         with writer:
             assert generation is None and not stale.exists()
             assert writer.domain_bindings_at(1) == ((b"companion", b"target"),)
+
+
+def test_default_reader_admits_only_on_semantic_demand(tmp_path, monkeypatch):
+    import mncs_store.embedded as embedded
+
+    _commit(tmp_path, b"one", b"payload")
+    opened = []
+    monkeypatch.setattr(EmbeddedStore, "_explicit_runtime", staticmethod(lambda: False))
+
+    class Admission(SemanticSessionDouble):
+        sha256_buffer = staticmethod(embedded.StoreSession.sha256_buffer)
+
+        def __init__(self, **kwargs):
+            super().__init__()
+            opened.append(self)
+
+    monkeypatch.setattr(embedded, "StoreSession", Admission)
+    with EmbeddedStore(tmp_path, read_only=True) as reader:
+        assert reader.domain_bindings_at(1) == ((b"test.domain/1", b"one"),)
+        assert reader.get_bound_object(b"test.domain/1", b"one").payload == b"payload"
+        assert not opened
+    assert not opened and not reader._domain_index
+    assert reader._generation_parts_cache is None
+    with pytest.raises(StoreError):
+        _ = reader.session
+    with EmbeddedStore(tmp_path, read_only=True) as reader:
+        assert reader.provenance["backend"] == Admission.backend
+        assert reader.session is opened[0]
+        assert len(opened) == 1
+
+
+def test_reader_does_not_adopt_late_runtime_or_ignore_explicit_artifact(tmp_path, monkeypatch):
+    _commit(tmp_path, b"one", b"payload")
+    selected = False
+    monkeypatch.setattr(EmbeddedStore, "_explicit_runtime", staticmethod(lambda: selected))
+    with EmbeddedStore(tmp_path, read_only=True) as reader:
+        selected = True
+        with pytest.raises(StoreError, match="runtime changed"):
+            _ = reader.session
+    monkeypatch.setenv("MNCS_STORE_ARTIFACT", str(tmp_path / "absent"))
+    with pytest.raises(StoreError):
+        EmbeddedStore(tmp_path, read_only=True)
+
+
+def test_generation_row_preserves_wire_fields_and_rejects_truncation():
+    from mncs_store.embedded import GENERATION_ENTRY, _Entry
+
+    fields = (b"a"*12, b"b"*32, b"c"*32, b"d"*32, 2**63 + 1, 2**64 - 1)
+    encoded = GENERATION_ENTRY.pack(*fields)
+    row = _Entry.from_record(b"prefix" + encoded, 6)
+    assert row == _Entry(*fields)
+    assert (row.logical_id, row.binding_id, row.representation_root,
+            row.content_id, row.total_length, row.ordinal) == fields
+    with pytest.raises(StoreIntegrityError):
+        _Entry.from_record(encoded[:-1], 0)
+    with pytest.raises(StoreIntegrityError):
+        _Entry(b"short", *fields[1:])
+
+
+def test_platform_guard_excludes_maintenance_and_releases(tmp_path):
+    _commit(tmp_path, b"one", b"data")
+    with EmbeddedStore(tmp_path, read_only=True, session=_session()) as first:
+        with EmbeddedStore(tmp_path, read_only=True, session=_session()):
+            with pytest.raises(StoreError, match="busy"):
+                EmbeddedStore(tmp_path, maintenance=True, session=_session())
+        assert first.current_generation == 1
+    with EmbeddedStore(tmp_path, maintenance=True, session=_session()):
+        with pytest.raises(StoreError, match="busy"):
+            EmbeddedStore(tmp_path, read_only=True, session=_session())
+
+if __name__ == "__main__":
+    if sys.argv[1] == "race":
+        index = int(sys.argv[3])
+        print(_commit(Path(sys.argv[2]), f"race-{index}".encode(), bytes([index]) * 97))
+    elif sys.argv[1] == "crash":
+        _abrupt_kill_worker(*sys.argv[2:])
+    else:
+        raise SystemExit("unknown Store test worker")

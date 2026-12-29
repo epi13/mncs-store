@@ -9,7 +9,8 @@ stays clean without creating a second source of truth.
 
 from __future__ import annotations
 
-import fcntl
+from .filesystem import lock_file, open_no_follow, unlock_file
+
 import hashlib
 import json
 import os
@@ -82,7 +83,7 @@ class _ReclamationBudget:
         size = st.st_size
         if size > self.max_bytes - self.bytes:
             raise _ReclamationIncomplete("reclamation byte budget exhausted")
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+        fd = open_no_follow(path, os.O_RDONLY)
         try:
             if not stat.S_ISREG(os.fstat(fd).st_mode):
                 raise StoreIntegrityError("reclamation encountered a non-regular artifact")
@@ -119,7 +120,7 @@ def _validate_retained_generation_inventory(
 def _sha256_file(path: Path) -> tuple[int, str]:
     hasher = hashlib.sha256()
     total = 0
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    fd = open_no_follow(path, os.O_RDONLY)
     try:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
@@ -138,7 +139,7 @@ def _sha256_file(path: Path) -> tuple[int, str]:
 def _sha256_prefix(path: Path, expected_bytes: int) -> str:
     hasher = hashlib.sha256()
     remaining = expected_bytes
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    fd = open_no_follow(path, os.O_RDONLY)
     try:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
@@ -288,7 +289,7 @@ def _save_mark_state(
 def _append_binary_records(path: Path, data: bytes) -> None:
     if not data:
         return
-    fd = os.open(path, os.O_CREAT | os.O_WRONLY | os.O_APPEND | os.O_NOFOLLOW, 0o600)
+    fd = open_no_follow(path, os.O_CREAT | os.O_WRONLY | os.O_APPEND)
     try:
         view = memoryview(data)
         while view:
@@ -497,10 +498,10 @@ def _prune_generations_resumable(
     """Bounded, resumable reachability analysis and fail-closed reclamation."""
     mark_dir = _validate_external_dir_target(Path(mark_path), store.path, "mark_path")
     mark_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-    lock_fd = os.open(mark_dir / "mark.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    lock_fd = open_no_follow(mark_dir / "mark.lock", os.O_CREAT | os.O_RDWR)
     try:
         try:
-            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            lock_file(lock_fd, exclusive=True, nonblocking=True)
         except BlockingIOError as exc:
             raise StoreError(
                 StoreResultCode.DENIED,
@@ -1114,7 +1115,7 @@ def _prune_generations_resumable(
                 or resolved_audit.resolve().is_relative_to(mark_dir)
             ):
                 raise StoreError(StoreResultCode.DENIED, "audit must live outside the reclaimed Store and mark directory")
-            fd = os.open(resolved_audit, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+            fd = open_no_follow(resolved_audit, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
             state["apply_in_progress"] = True
             _save_mark_state(mark_dir, state, dirty_files)
 
@@ -1179,7 +1180,7 @@ def _prune_generations_resumable(
             )
     finally:
         try:
-            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            unlock_file(lock_fd)
         except OSError:
             pass
         os.close(lock_fd)
