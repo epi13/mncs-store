@@ -18,7 +18,8 @@ import struct
 import time
 import threading
 from array import array
-from collections import OrderedDict
+from bisect import bisect_left
+from collections import ChainMap, OrderedDict
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -256,6 +257,63 @@ class _Entry:
         return struct.unpack_from(">Q", self._row, 116)[0]
 
 
+def _packed(entry: _Entry) -> bytes:
+    return entry._row
+
+
+def _check_distinct_logical(rows: Sequence[_Entry]) -> None:
+    for i in range(1, len(rows)):
+        if rows[i - 1]._row.startswith(rows[i].logical_id):
+            raise StoreIntegrityError("Store generation repeats a logical object")
+
+
+def _locate_logical(rows: Sequence[_Entry], logical: bytes) -> _Entry | None:
+    pos = bisect_left(rows, logical, key=_packed)
+    return rows[pos] if pos < len(rows) and rows[pos]._row.startswith(logical) else None
+
+
+class _EntryKeys:
+    """Sorted references to packed records, with a bounded append buffer.
+
+    Use full keys for every comparison. Never retain copied identifiers.
+    The fixed-size append buffer amortizes reordering on publication.
+    """
+
+    __slots__ = ("rows", "pending", "key")
+
+    def __init__(self, entries, key):
+        self.key = key
+        self.rows = sorted(entries, key=key)
+        self.pending = {}
+        for i in range(1, len(self.rows)):
+            if key(self.rows[i-1]) == key(self.rows[i]):
+                raise StoreIntegrityError("Store generation repeats a " + (
+                    "binding id" if key is _Entry.binding_id.fget else "logical id"))
+
+    def __len__(self):
+        return len(self.rows) + len(self.pending)
+
+    def get(self, identity):
+        row = self.pending.get(identity)
+        if row is not None:
+            return row
+        i = bisect_left(self.rows, identity, key=self.key)
+        if i < len(self.rows) and self.key(self.rows[i]) == identity:
+            return self.rows[i]
+        return None
+
+    def __contains__(self, identity):
+        return self.get(identity) is not None
+
+    def extend(self, entries):
+        for row in entries:
+            self.pending[self.key(row)] = row
+        if len(self.pending) >= 1024:
+            self.rows.extend(self.pending.values())
+            self.rows.sort(key=self.key)
+            self.pending.clear()
+
+
 def _sync_directory(path: Path) -> None:
     try:
         descriptor = os.open(path, os.O_RDONLY)
@@ -357,10 +415,10 @@ class EmbeddedStore:
             self._domain_index_generation: int | None = None
             self._binding_generations: array | None = None
             self._domain_index: list[tuple[_Entry, bytes, bytes]] = []
-            self._domain_entries_by_key: dict[tuple[bytes, bytes], _Entry] = {}
+            self._domain_entries_by_key: dict[tuple[bytes, bytes], _Entry] | ChainMap = {}
             self._domain_entries_by_schema: dict[bytes, list[tuple[_Entry, bytes, bytes]]] = {}
             self._entry_index_generation: int | None = None
-            self._entries_by_binding: dict[bytes, _Entry] = {}
+            self._entries_by_binding: _EntryKeys | dict = {}
             # A single exact-generation metadata view avoids reparsing an
             # unchanged checkpoint for every publication in one resident process.
             # It is derived, bounded, and discarded on cache miss or oversized
@@ -369,7 +427,7 @@ class EmbeddedStore:
             self._generation_parts_cache: tuple[
                 list[_Entry], list[bytes], list[bytes]
             ] | None = None
-            self._entry_logical_ids: set[bytes] = set()
+            self._entry_logical_ids: _EntryKeys | set = set()
             self._max_entry_ordinal = 0
             if read_only:
                 # Read the committed head only. No recovery, lock creation,
@@ -963,7 +1021,7 @@ class EmbeddedStore:
         relations: list[bytes],
         provenance: list[bytes],
     ) -> bytes:
-        ordered = sorted(entries, key=lambda item: item.logical_id)
+        ordered = sorted(entries, key=_packed)
         raw = GENERATION_HEADER.pack(
             GENERATION_MAGIC,
             VERSION,
@@ -994,7 +1052,7 @@ class EmbeddedStore:
         """
         if generation < 1 or parent_generation != generation - 1:
             raise StoreIntegrityError("Store generation delta parent is not the prior generation")
-        ordered = sorted(entries, key=lambda item: item.logical_id)
+        ordered = sorted(entries, key=_packed)
         raw = GENERATION_DELTA_HEADER.pack(
             GENERATION_DELTA_MAGIC,
             VERSION,
@@ -1034,27 +1092,34 @@ class EmbeddedStore:
         if generation % GENERATION_CHECKPOINT_INTERVAL == 0:
             return self._generation_bytes(generation, entries, relations, provenance)
 
-        old_by_id = {entry.logical_id: entry for entry in previous_entries}
-        new_by_id = {entry.logical_id: entry for entry in entries}
-        if len(old_by_id) != len(previous_entries) or len(new_by_id) != len(entries):
-            raise StoreIntegrityError("Store generation repeats a logical object")
-        if not old_by_id.keys() <= new_by_id.keys():
-            raise StoreIntegrityError("Store generation removed a committed object")
-        delta_entries: list[_Entry] = []
-        for logical_id, entry in new_by_id.items():
-            old = old_by_id.get(logical_id)
-            if old is None:
-                delta_entries.append(entry)
-            elif old != entry:
-                # A Store identity is immutable. A new physical representation
-                # may update only the root selected by the generation.
-                if (old.logical_id != entry.logical_id
-                        or old.binding_id != entry.binding_id
-                        or old.content_id != entry.content_id
-                        or old.total_length != entry.total_length
-                        or old.ordinal != entry.ordinal):
-                    raise StoreIntegrityError("Store generation rewrote immutable object identity")
-                delta_entries.append(entry)
+        # The normal batch builder appends to an exact copy of the old
+        # sequence. Validate all keys without two complete identity maps.
+        n = len(previous_entries)
+        if len(entries) >= n and entries[:n] == previous_entries:
+            _check_distinct_logical(sorted(entries, key=_packed))
+            delta_entries = entries[n:]
+        else:
+            old_by_id = {entry.logical_id: entry for entry in previous_entries}
+            new_by_id = {entry.logical_id: entry for entry in entries}
+            if len(old_by_id) != len(previous_entries) or len(new_by_id) != len(entries):
+                raise StoreIntegrityError("Store generation repeats a logical object")
+            if not old_by_id.keys() <= new_by_id.keys():
+                raise StoreIntegrityError("Store generation removed a committed object")
+            delta_entries: list[_Entry] = []
+            for logical_id, entry in new_by_id.items():
+                old = old_by_id.get(logical_id)
+                if old is None:
+                    delta_entries.append(entry)
+                elif old != entry:
+                    # A Store identity is immutable. A new physical representation
+                    # may update only the root selected by the generation.
+                    if (old.logical_id != entry.logical_id
+                            or old.binding_id != entry.binding_id
+                            or old.content_id != entry.content_id
+                            or old.total_length != entry.total_length
+                            or old.ordinal != entry.ordinal):
+                        raise StoreIntegrityError("Store generation rewrote immutable object identity")
+                    delta_entries.append(entry)
         if (len(relations) < len(previous_relations)
                 or relations[:len(previous_relations)] != previous_relations):
             raise StoreIntegrityError("Store generation rewrote committed relations")
@@ -1091,7 +1156,7 @@ class EmbeddedStore:
         if len(raw) != expected:
             raise StoreIntegrityError("Store generation has a torn record tail")
         entries: list[_Entry] = []
-        seen: set[bytes] = set()
+        ordered = True
         offset = GENERATION_HEADER.size
         # Both checkpoint and reconstructed reader normally use logical
         # order. A miss (including noncanonical order) always decodes disk.
@@ -1107,10 +1172,14 @@ class EmbeddedStore:
             else:
                 entry = _Entry.from_record(raw, offset)
             offset += GENERATION_ENTRY.size
-            if entry.logical_id in seen:
+            if entries and entries[-1]._row >= entry._row:
+                ordered = False
+            if entries and entries[-1]._row.startswith(entry.logical_id):
                 raise StoreIntegrityError("Store generation repeats a logical object")
-            seen.add(entry.logical_id)
             entries.append(entry)
+        if not ordered:
+            # Accept older unordered tables without changing their observed order.
+            _check_distinct_logical(sorted(entries, key=_packed))
         relations_start = offset
         relations_end = relations_start + relation_count * RELATION_SIZE
         relations = [
@@ -1208,12 +1277,18 @@ class EmbeddedStore:
         base_entries, base_relations, base_provenance = self._parse_generation_parts(
             selected_raw, selected_generation, reuse)
         del selected_raw
-        entries_by_id = {entry.logical_id: entry for entry in base_entries}
+        # Only delta identities need a mutable map. The first twelve bytes
+        # of each canonical row are the logical key, even for an older
+        # unordered checkpoint. Sorting references never copies row bodies.
+        base_entries.sort(key=_packed)
+        changes: dict[bytes, _Entry] = {}
         relations = list(base_relations)
         provenance = list(base_provenance)
         for delta_entries, delta_relations, delta_provenance in reversed(pending):
             for entry in delta_entries:
-                previous = entries_by_id.get(entry.logical_id)
+                previous = changes.get(entry.logical_id)
+                if previous is None:
+                    previous = _locate_logical(base_entries, entry.logical_id)
                 if previous is not None and (
                     previous.binding_id != entry.binding_id
                     or previous.content_id != entry.content_id
@@ -1221,10 +1296,19 @@ class EmbeddedStore:
                     or previous.ordinal != entry.ordinal
                 ):
                     raise StoreIntegrityError("Store generation delta rewrote immutable object identity")
-                entries_by_id[entry.logical_id] = entry
+                changes[entry.logical_id] = entry
             relations.extend(delta_relations)
             provenance.extend(delta_provenance)
-        return sorted(entries_by_id.values(), key=lambda item: item.logical_id), relations, provenance
+        additions = []
+        for key, updated in changes.items():
+            i = bisect_left(base_entries, key, key=_packed)
+            if i < len(base_entries) and base_entries[i]._row.startswith(key):
+                base_entries[i] = updated
+            else:
+                additions.append(updated)
+        base_entries.extend(additions)
+        base_entries.sort(key=_packed)
+        return base_entries, relations, provenance
 
     def _parse_generation(self, raw: bytes, expected_generation: int) -> list[_Entry]:
         entries, _relations, _provenance = self._generation_parts_from_bytes(
@@ -3877,12 +3961,8 @@ class EmbeddedStore:
     def _cache_entry_index(
         self, generation: int, entries: Sequence[_Entry],
     ) -> None:
-        by_binding = {entry.binding_id: entry for entry in entries}
-        logical_ids = {entry.logical_id for entry in entries}
-        if len(by_binding) != len(entries):
-            raise StoreIntegrityError("Store generation repeats a binding id")
-        if len(logical_ids) != len(entries):
-            raise StoreIntegrityError("Store generation repeats a logical id")
+        by_binding = _EntryKeys(entries, _Entry.binding_id.fget)
+        logical_ids = _EntryKeys(entries, _Entry.logical_id.fget)
         self._entries_by_binding = by_binding
         self._entry_logical_ids = logical_ids
         self._entry_index_generation = generation
@@ -3922,10 +4002,8 @@ class EmbeddedStore:
             or len(self._entries_by_binding) != len(previous_entries)
         ):
             return
-        self._entries_by_binding.update(
-            (entry.binding_id, entry) for entry in additions
-        )
-        self._entry_logical_ids.update(entry.logical_id for entry in additions)
+        self._entries_by_binding.extend(additions)
+        self._entry_logical_ids.extend(additions)
         self._max_entry_ordinal = max(
             self._max_entry_ordinal,
             max((entry.ordinal for entry in additions), default=previous_generation),
@@ -4018,7 +4096,9 @@ class EmbeddedStore:
         self._cache_generation_parts(generation, *snapshot)
         # Keep mutable containers independent across future writer appends.
         self._domain_index = reader._domain_index.copy()
-        self._domain_entries_by_key = reader._domain_entries_by_key.copy()
+        # A read-only owner only replaces its map on rebuild/close. Keep
+        # the verified map as an immutable base, appending to a private layer.
+        self._domain_entries_by_key = ChainMap({}, reader._domain_entries_by_key)
         self._domain_entries_by_schema = {
             schema: rows.copy() for schema, rows in reader._domain_entries_by_schema.items()
         }
@@ -4042,9 +4122,12 @@ class EmbeddedStore:
             prev_gen is not None and 0 < generation - prev_gen <= 128
         ) else ()
         versioned_hint = self._versioned_binding_names(len(entries)) if not prior_rows else None
-        # On a cold reader retain just the publication stamp missing from
-        # each decoded binding tuple. Incremental views rebuild on promotion.
-        stamps = (array("Q") if self.read_only and not prior_rows
+        # Carry stamps only for byte-identical rows with known stamps.
+        # Promotion still verifies every binding against disk.
+        prior_stamps = self._binding_generations
+        can_share = not prior_rows or (
+            prior_stamps is not None and len(prior_stamps) == len(prior_rows))
+        stamps = (array("Q") if self.read_only and can_share
                   and self._generation_parts_cache_generation == generation else None)
         indexed: list[tuple[_Entry, bytes, bytes]] = []
         schemas: dict[bytes, bytes] = {}
@@ -4053,6 +4136,8 @@ class EmbeddedStore:
             for position, entry in enumerate(entries):
                 if position < len(prior_rows) and prior_rows[position][0] == entry:
                     indexed.append(prior_rows[position])
+                    if stamps is not None:
+                        stamps.append(prior_stamps[position])
                     continue
                 schema, identity, logical, content, root, binding_generation = self._read_binding(
                     entry.binding_id, entry.representation_root

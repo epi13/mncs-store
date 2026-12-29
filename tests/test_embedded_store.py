@@ -1840,3 +1840,21 @@ if __name__ == "__main__":
         _abrupt_kill_worker(*sys.argv[2:])
     else:
         raise SystemExit("unknown Store test worker")
+
+
+def test_reader_advance_retains_revalidatable_stamps_and_shares_only_base(tmp_path):
+    with _companion_fixture(tmp_path) as reader:
+        with EmbeddedStore(tmp_path, session=_session()) as other:
+            other.put_bound_object(domain_schema=b"companion", domain_identity=b"second",
+                                    descriptor=b"test", payload=b"two", expected_generation=1)
+        assert len(reader.domain_bindings_at(2)) == 2
+        writer, generation = reader.open_writable_companion()
+        with writer:
+            assert generation == 2
+            assert writer._domain_entries_by_key.maps[1] is reader._domain_entries_by_key
+            writer.put_bound_object(domain_schema=b"companion", domain_identity=b"third",
+                                    descriptor=b"test", payload=b"three", expected_generation=2)
+            assert len(writer._domain_entries_by_key.maps[0]) == 1
+            assert len(reader.domain_bindings_at(2)) == 2
+            assert len(reader.domain_bindings_at(3)) == 3
+            assert writer.get_bound_object(b"companion", b"target").payload == b"first"

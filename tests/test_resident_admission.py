@@ -144,3 +144,45 @@ def test_external_advance_shares_only_matching_rows():
     disk = store._generation_bytes(2, [base, addition], [], [])
     entries, _, _ = store._generation_parts_from_bytes(2, disk)
     assert entries == [base, addition] and entries[0] is base
+
+def test_compact_keys_survive_append_boundary_and_reject_duplicates():
+    from mncs_store.embedded import _Entry, _EntryKeys, StoreIntegrityError
+
+    def row(i):
+        return _Entry(i.to_bytes(12, "big"), (2049-i).to_bytes(32, "big"),
+                      b"r"*32, b"c"*32, 1, i)
+    rows = [row(i) for i in range(2049)]
+    for field in (_Entry.binding_id.fget, _Entry.logical_id.fget):
+        index = _EntryKeys(rows[:1], field)
+        for offset in range(1, len(rows), 32):
+            index.extend(rows[offset:offset+32])
+            assert index.get(field(rows[offset])) is rows[offset]
+        assert len(index) == len(rows) and not index.pending
+        assert index.get(b"missing") is None
+        assert all(index.get(field(item)) is item for item in rows)
+        with pytest.raises(StoreIntegrityError, match="repeats"):
+            _EntryKeys([rows[0], rows[-1], rows[0]], field)
+
+
+def test_delta_overlay_preserves_physical_update_and_refuses_rewrite(tmp_path):
+    from mncs_store.embedded import _Entry, StoreIntegrityError
+
+    store = object.__new__(EmbeddedStore)
+    store.path = tmp_path
+    directory = tmp_path / "generations"
+    directory.mkdir()
+
+    def row(i, root=b"r", content=b"c"):
+        return _Entry(bytes([i])*12, bytes([i])*32, root*32, content*32, 1, i)
+
+    base = store._generation_bytes(1, [row(1), row(3)], [], [])
+    (directory / f"{1:016x}").write_bytes(base)
+    second = store._generation_delta_bytes(2, 1, [row(2), row(3, b"x")], [], [])
+    (directory / f"{2:016x}").write_bytes(second)
+    third = store._generation_delta_bytes(3, 2, [row(2, b"y")], [], [])
+    assert store._generation_parts_from_bytes(3, third)[0] == [
+        row(1), row(2, b"y"), row(3, b"x")]
+    for i in (2, 3):
+        bad = store._generation_delta_bytes(3, 2, [row(i, content=b"d")], [], [])
+        with pytest.raises(StoreIntegrityError, match="rewrote"):
+            store._generation_parts_from_bytes(3, bad)
