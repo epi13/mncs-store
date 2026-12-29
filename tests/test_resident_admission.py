@@ -186,3 +186,22 @@ def test_delta_overlay_preserves_physical_update_and_refuses_rewrite(tmp_path):
         bad = store._generation_delta_bytes(3, 2, [row(i, content=b"d")], [], [])
         with pytest.raises(StoreIntegrityError, match="rewrote"):
             store._generation_parts_from_bytes(3, bad)
+
+
+def test_intent_probe_requires_selected_sources_and_refuses_mixed_batches(
+    admission, monkeypatch, tmp_path
+):
+    for key in ("MNCS_LANGUAGE_ROOT", "MNCS_STORE_ROOT", "MNCS_BIN", "MNCS_EMBED_LIB"):
+        monkeypatch.setenv(key, str(tmp_path))
+    monkeypatch.delenv("MNCS_STORE_ARTIFACT", raising=False)
+    with StoreSession(_intent_probe=True) as session:
+        probe = {"module": "store.intent.v1", "function": "default_intent"}
+        other = {"module": "store.generation.v1", "function": "cas_decide"}
+        with pytest.raises(StoreError, match="cannot serve"):
+            session.call_batch([probe, other])
+        assert not admission.executed
+        session.call_batch([probe])
+        assert len(admission.executed) == 1
+    monkeypatch.delenv("MNCS_EMBED_LIB")
+    with pytest.raises(StoreError, match="pinned runtime"):
+        StoreSession(_intent_probe=True)

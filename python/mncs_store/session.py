@@ -434,6 +434,8 @@ class StoreSession:
             store_root = Path(selection["MNCS_STORE_ROOT"]).resolve() if selection else _store_root()
             language = Path(selection["MNCS_LANGUAGE_ROOT"]).resolve() if selection else _language_root()
             entry = "resident.mncs" if getattr(self, "_resident", False) else "application.mncs"
+            if getattr(self, "_intent_probe", False):
+                entry = "intent.mncs"
             source = store_root / "src" / "store" / entry
             compiler = (Path(selection["MNCS_BIN"]) if selection else
                         Path(os.environ.get("MNCS_BIN", str(_language_target("mncs")))))
@@ -546,6 +548,7 @@ class StoreSession:
 
     def __init__(self, *, command_executor: object | None = None,
                  _resident: bool | None = None,
+                 _intent_probe: bool = False,
                  _parent: StoreSession | None = None) -> None:
         self._selection = (_parent._selection if _parent is not None else
                            _selected_sources() if command_executor is None else None)
@@ -554,7 +557,10 @@ class StoreSession:
             _resident = bool(self._selection and (
                 Path(self._selection["MNCS_STORE_ROOT"]) / "src/store/resident.mncs"
             ).is_file())
-        self._resident = _resident
+        if _intent_probe and not self._selection:
+            raise StoreError(StoreResultCode.DENIED, "intent probe requires a pinned runtime")
+        self._intent_probe = _intent_probe
+        self._resident = _resident and not _intent_probe
         self._closure = None
         self._gate = threading.RLock()
         started = time.perf_counter()
@@ -680,6 +686,12 @@ class StoreSession:
             })
 
         started = time.perf_counter()
+        if getattr(self, "_intent_probe", False) and any(
+            item["module"] != "store.intent.v1"
+            or item["function"] not in ("default_intent", "validate")
+            for item in request
+        ):
+            raise StoreError(StoreResultCode.DENIED, "intent probe cannot serve other operations")
         if self._resident and any(item["module"] not in (
             "store.content.v1", "store.generation.v1", "store.recovery.v1"
         ) for item in request):

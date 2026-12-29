@@ -3916,6 +3916,14 @@ class EmbeddedStore:
         resolved_entries: dict[tuple[bytes, bytes], _Entry] = {}
         missing_keys: list[tuple[bytes, bytes]] = []
 
+        # A provider can enumerate a directory, then lose the head race
+        # before materialization. Refresh the already-resident directory
+        # against the pinned head once instead of dispatching a VM digest
+        # for every historical key. A cold or single-key read stays selective.
+        prior = self._domain_index_generation
+        if prior is not None and prior < generation and len(unique_keys) >= 64:
+            self._domain_binding_index(generation)
+
         if self._domain_index_generation == generation:
             by_key = self._domain_entries_by_key
             for key in unique_keys:

@@ -1858,3 +1858,26 @@ def test_reader_advance_retains_revalidatable_stamps_and_shares_only_base(tmp_pa
             assert len(reader.domain_bindings_at(2)) == 2
             assert len(reader.domain_bindings_at(3)) == 3
             assert writer.get_bound_object(b"companion", b"target").payload == b"first"
+
+
+def test_large_batch_refreshes_resident_directory_on_head_race(tmp_path, monkeypatch):
+    schema = b"race/1"
+    pairs = [(schema, str(i).encode()) for i in range(65)]
+    with EmbeddedStore(tmp_path, session=_session()) as writer:
+        writer.put_bound_objects(
+            [BoundObjectInput(s, k, b"v", k) for s, k in pairs[:-1]],
+            expected_generation=0)
+        with EmbeddedStore(tmp_path, session=_session(), read_only=True) as reader:
+            assert len(reader.domain_bindings_at(1)) == 64
+            writer.put_bound_object(domain_schema=schema, domain_identity=b"64",
+                                    descriptor=b"v", payload=b"64", expected_generation=1)
+            monkeypatch.setattr(reader, "_binding_ids",
+                                lambda _: pytest.fail("rehashing existing directory"))
+            selected = [pairs[-1], *pairs[::-1]]
+            result = reader.get_bound_objects(selected)
+            assert [item.payload for item in result] == [key for _, key in selected]
+            assert reader._domain_index_generation == 2
+            record = reader._domain_entries_by_key[pairs[0]]
+            reader._binding_path(record.binding_id).write_bytes(b"torn")
+            with pytest.raises(StoreIntegrityError):
+                reader.get_bound_objects(selected)

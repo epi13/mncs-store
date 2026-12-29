@@ -478,7 +478,7 @@ def main():
                 },
             )
         else:
-            with StoreSession() as session:
+            with StoreSession(_intent_probe=args.operation == "status") as session:
                 if embedded:
                     response.update(
                         status="ok",
