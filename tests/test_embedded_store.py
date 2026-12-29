@@ -353,8 +353,6 @@ def test_generation_scoped_domain_index_advances_across_small_publications(
         )] == [b"first"]
         cached_index = store._domain_index
         cached_keys = store._domain_entries_by_key
-        cached_schemas = store._domain_entries_by_schema
-        cached_schema_entries = cached_schemas[b"test.domain/1"]
 
         second = store.put_bound_object(
             domain_schema=b"test.domain/1",
@@ -368,8 +366,6 @@ def test_generation_scoped_domain_index_advances_across_small_publications(
         assert len(store._domain_index) == 2
         assert store._domain_index is cached_index
         assert store._domain_entries_by_key is cached_keys
-        assert store._domain_entries_by_schema is cached_schemas
-        assert cached_schemas[b"test.domain/1"] is cached_schema_entries
         assert (b"test.domain/1", b"second") in cached_keys
         assert [item.domain_identity for item in store.find_bound_objects(
             b"test.domain/1", b"second"
@@ -387,8 +383,6 @@ def test_generation_scoped_domain_index_advances_across_small_publications(
         assert len(store._domain_index) == 4
         assert store._domain_index is cached_index
         assert store._domain_entries_by_key is cached_keys
-        assert store._domain_entries_by_schema is cached_schemas
-        assert cached_schemas[b"test.domain/1"] is cached_schema_entries
         assert (b"test.domain/1", b"fourth") in cached_keys
         assert [item.domain_identity for item in store.find_bound_objects(
             b"test.domain/1", b"fourth"
@@ -1677,7 +1671,7 @@ def test_companion_validates_again_without_rebuilding_and_keeps_reader_isolated(
                                     descriptor=b"test", payload=b"more", expected_generation=1)
             assert len(writer.domain_bindings_at(2)) == 2
             assert len(owner.domain_bindings_at(1)) == 1
-            assert len(owner._domain_entries_by_schema[b"companion"]) == 1
+            assert owner.domain_bindings_at(1) == ((b"companion", b"target"),)
             assert len(owner._domain_entries_by_key) == 1
         assert owner.get_bound_object(b"companion", b"target").payload == b"first"
 
@@ -1851,10 +1845,11 @@ def test_reader_advance_retains_revalidatable_stamps_and_shares_only_base(tmp_pa
         writer, generation = reader.open_writable_companion()
         with writer:
             assert generation == 2
-            assert writer._domain_entries_by_key.maps[1] is reader._domain_entries_by_key
+            assert writer._domain_entries_by_key.slots is reader._domain_entries_by_key.slots
             writer.put_bound_object(domain_schema=b"companion", domain_identity=b"third",
                                     descriptor=b"test", payload=b"three", expected_generation=2)
-            assert len(writer._domain_entries_by_key.maps[0]) == 1
+            assert writer._domain_entries_by_key.slots is not reader._domain_entries_by_key.slots
+            assert (b"companion", b"third") not in reader._domain_entries_by_key
             assert len(reader.domain_bindings_at(2)) == 2
             assert len(reader.domain_bindings_at(3)) == 3
             assert writer.get_bound_object(b"companion", b"target").payload == b"first"
@@ -1881,3 +1876,63 @@ def test_large_batch_refreshes_resident_directory_on_head_race(tmp_path, monkeyp
             reader._binding_path(record.binding_id).write_bytes(b"torn")
             with pytest.raises(StoreIntegrityError):
                 reader.get_bound_objects(selected)
+
+
+def test_bounded_domain_lookup_collision_fork_and_scan(monkeypatch):
+    from mncs_store import embedded
+    monkeypatch.setattr(embedded, "hash", lambda key: 3, raising=False)
+    monkeypatch.setattr(embedded._DomainLookup, "MAX_SLOTS", 8)
+    rows = [(i, b"s", bytes([i])) for i in range(9)]
+    base = embedded._DomainLookup(rows[:5])
+    assert len(base.slots) == 8
+    assert base.select([r[1:] for r in rows]) == {r[1:]: r[0] for r in rows[:5]}
+    writer = base.fork(base.rows.copy())
+    writer.extend(rows[5:6])
+    assert writer.slots is None and len(base.slots) == 8
+    writer.extend(rows[6:])
+    assert writer.select([r[1:] for r in rows]) == {r[1:]: r[0] for r in rows}
+    assert writer.get((b"s", b"absent")) is None
+    assert rows[5][1:] not in base
+    for n in (3, 8):
+        with pytest.raises(StoreIntegrityError, match="repeats a domain binding"):
+            embedded._DomainLookup(rows[:n] + [rows[0]])
+
+
+def test_batch_delta_skips_full_diff_and_rejects_logical_collision(tmp_path, monkeypatch):
+    with EmbeddedStore(tmp_path, session=_session(), verify_on_open=False) as store:
+        def item(k):
+            return BoundObjectInput(b"s", k, b"d", k)
+        monkeypatch.setattr(store, "_generation_publication_bytes",
+                            lambda *args: pytest.fail("diffing entire append-only parent"))
+        first = store.put_bound_objects([item(b"a"), item(b"b")], expected_generation=0)
+        store.put_bound_objects([item(b"c")], expected_generation=1)
+        monkeypatch.setattr(store, "_logical_id", lambda _: first.commits[0].logical_id)
+        with pytest.raises(StoreIntegrityError, match="repeats a logical object"):
+            store.put_bound_objects([item(b"d")], expected_generation=2)
+        assert store.current_generation == 2
+    with EmbeddedStore(tmp_path, session=_session()) as store:
+        assert [v.payload for v in store.find_bound_objects(b"s")] == [b"a", b"b", b"c"]
+
+
+def test_retired_reader_releases_directory_without_closing_vm_or_snapshot(tmp_path):
+    with _companion_fixture(tmp_path) as owner:
+        expected = owner.domain_bindings_at(1)
+        writer, proof = owner.open_writable_companion()
+        with writer:
+            assert proof == 1
+            with pytest.raises(StoreError):
+                owner.release_companion_reader(writer)
+            with pytest.raises(StoreError):
+                writer.release_companion_reader(writer)
+            with EmbeddedStore(tmp_path, session=_session(), read_only=True) as other:
+                with pytest.raises(StoreError):
+                    writer.release_companion_reader(other)
+            writer.release_companion_reader(owner)
+            assert not owner._domain_index and owner._generation_parts_cache is None
+            assert owner._lifetime_lock_fd is not None and owner.session is writer.session
+            assert writer.get_bound_object(*expected[0]).payload == b"first"
+            writer.put_bound_object(domain_schema=b"companion", domain_identity=b"second",
+                                    descriptor=b"v", payload=b"two", expected_generation=1)
+            assert owner.domain_bindings_at(1) == expected
+            assert len(writer.domain_bindings_at(2)) == 2
+        assert owner.get_bound_object(b"companion", b"second").payload == b"two"
