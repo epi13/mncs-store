@@ -39,6 +39,19 @@ Machine-native persistent storage for MNCS: typed objects, graphs, tensors, mode
 > relationship representation is `store.relationship` (172 bytes); the old
 > relation source implementations are no longer active.
 
+Default embedded writers admit `store.resident.v1` for ordinary content,
+generation and recovery calls. A broader batch requires matching source
+and runtime identities before the full application takes over. Full
+application admission may transiently overlap the smaller VM. Custom
+executors and explicit artifacts keep their original admission rules.
+
+A writable companion revalidates the generation and binding files before
+sharing the reader's immutable checkpoint and ordinal lists. Each writer
+keeps a private append tail. Refreshing or closing the reader replaces
+its references without changing a companion's view. The generation table
+and domain enumeration still scale with history. This optimization does
+not coordinate independent processes or impose a machine memory limit.
+
 `store.provenance.v1` (112 bytes) and `store.commit_feed.v1` (56 bytes) remain
 versioned native records stored separately from object payload chunks.
 `store.semantic_state.v1` adds a 164-byte identity-bound payload for

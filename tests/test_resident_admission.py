@@ -205,3 +205,13 @@ def test_intent_probe_requires_selected_sources_and_refuses_mixed_batches(
     monkeypatch.delenv("MNCS_EMBED_LIB")
     with pytest.raises(StoreError, match="pinned runtime"):
         StoreSession(_intent_probe=True)
+
+
+def test_default_writer_admits_small_then_expands_before_broad_call(admission, tmp_path, monkeypatch):
+    monkeypatch.setattr(EmbeddedStore, "_recover", lambda self: None)
+    with EmbeddedStore(tmp_path, verify_on_open=False) as writer:
+        writer.session.call("store.generation.v1", "cas_decide", [])
+        assert admission.executed == [b"resident"]
+        writer.session.call("store.application.v1", "provider_version", [])
+        assert admission.executed == [b"resident", b"full"]
+    assert admission.closed == [b"resident", b"full"]

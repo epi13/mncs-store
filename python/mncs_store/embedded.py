@@ -23,7 +23,7 @@ from collections import OrderedDict
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, Iterator, Sequence
+from typing import Callable, Iterator, Sequence, TypeVar
 
 from .errors import BatchCommitResult, CommitResult, StoreError, StoreIntegrityError, StoreResultCode
 from .filesystem import is_file_no_follow
@@ -209,17 +209,16 @@ class MaterializedView:
         return self.satisfied and self.latency_permitted
 
 
-@dataclass(frozen=True, slots=True, init=False)
-class _Entry:
-    """Keep the canonical fixed-size row packed until a field is requested."""
+class _Entry(bytes):
+    """One immutable wire row. No wrapper or per-entry instance dictionary."""
 
-    _row: bytes
+    __slots__ = ()
 
-    def __init__(self, logical_id: bytes, binding_id: bytes, representation_root: bytes,
-                 content_id: bytes, total_length: int, ordinal: int) -> None:
+    def __new__(cls, logical_id: bytes, binding_id: bytes, representation_root: bytes,
+                content_id: bytes, total_length: int, ordinal: int) -> _Entry:
         if tuple(map(len, (logical_id, binding_id, representation_root, content_id))) != (12, 32, 32, 32):
             raise StoreIntegrityError("Store generation entry has invalid identity widths")
-        object.__setattr__(self, "_row", GENERATION_ENTRY.pack(
+        return bytes.__new__(cls, GENERATION_ENTRY.pack(
             logical_id, binding_id, representation_root, content_id, total_length, ordinal))
 
     @classmethod
@@ -228,48 +227,80 @@ class _Entry:
         row = raw[offset:offset + GENERATION_ENTRY.size]
         if len(row) != GENERATION_ENTRY.size:
             raise StoreIntegrityError("Store generation entry is truncated")
-        entry = object.__new__(cls)
-        object.__setattr__(entry, "_row", row)
-        return entry
+        return bytes.__new__(cls, row)
 
     @property
     def logical_id(self) -> bytes:
-        return self._row[:12]
+        return self[:12]
 
     @property
     def binding_id(self) -> bytes:
-        return self._row[12:44]
+        return self[12:44]
 
     @property
     def representation_root(self) -> bytes:
-        return self._row[44:76]
+        return self[44:76]
 
     @property
     def content_id(self) -> bytes:
-        return self._row[76:108]
+        return self[76:108]
 
     @property
     def total_length(self) -> int:
-        return struct.unpack_from(">Q", self._row, 108)[0]
+        return struct.unpack_from(">Q", self, 108)[0]
 
     @property
     def ordinal(self) -> int:
-        return struct.unpack_from(">Q", self._row, 116)[0]
-
-
-def _packed(entry: _Entry) -> bytes:
-    return entry._row
+        return struct.unpack_from(">Q", self, 116)[0]
 
 
 def _check_distinct_logical(rows: Sequence[_Entry]) -> None:
     for i in range(1, len(rows)):
-        if rows[i - 1]._row.startswith(rows[i].logical_id):
+        if rows[i - 1].startswith(rows[i].logical_id):
             raise StoreIntegrityError("Store generation repeats a logical object")
 
 
 def _locate_logical(rows: Sequence[_Entry], logical: bytes) -> _Entry | None:
-    pos = bisect_left(rows, logical, key=_packed)
-    return rows[pos] if pos < len(rows) and rows[pos]._row.startswith(logical) else None
+    pos = bisect_left(rows, logical)
+    return rows[pos] if pos < len(rows) and rows[pos].startswith(logical) else None
+
+
+_T = TypeVar("_T")
+
+
+class _AppendRows(Sequence[_T]):
+    """A read-only owner's list plus a private append tail.
+
+    Readers replace their lists on refresh or close. Never wrap a mutable
+    writer's lists here. Several independently validated companions can
+    therefore append without cloning the checkpoint or seeing peer writes.
+    """
+
+    __slots__ = ("base", "tail")
+
+    def __init__(self, base: Sequence[_T]):
+        self.base = base
+        self.tail: list[_T] = []
+
+    def __len__(self):
+        return len(self.base) + len(self.tail)
+
+    def __iter__(self):
+        yield from self.base
+        yield from self.tail
+
+    def __getitem__(self, index):
+        if isinstance(index, slice):
+            return [self[i] for i in range(*index.indices(len(self)))]
+        if index < 0:
+            index += len(self)
+            if index < 0:
+                raise IndexError(index)
+        size = len(self.base)
+        return self.base[index] if index < size else self.tail[index - size]
+
+    def extend(self, rows):
+        self.tail.extend(rows)
 
 
 class _DomainLookup:
@@ -479,9 +510,13 @@ class EmbeddedStore:
         self._session = session
         # A scoped compiler/runner must be admitted before its owner restores
         # the process environment. Only the default reader can defer admission.
-        if session is None and (not read_only or command_executor is not None
-                                or self._explicit_runtime()):
-            self._session = StoreSession(command_executor=command_executor)
+        if session is None:
+            if command_executor is not None or self._explicit_runtime():
+                self._session = StoreSession(command_executor=command_executor)
+            elif not read_only:
+                # Ordinary publication uses the same native closure as the
+                # default reader. Broader batches expand before dispatch.
+                self._session = StoreSession(_resident=True)
         self._owns_session = session is None
         self._failpoint = failpoint
         self._closed = False
@@ -513,7 +548,7 @@ class EmbeddedStore:
             self._commit_feed: bytes | None = None
             self._domain_index_generation: int | None = None
             self._binding_generations: array | None = None
-            self._domain_index: list[tuple[_Entry, bytes, bytes]] = []
+            self._domain_index: list[tuple[_Entry, bytes, bytes]] | _AppendRows[tuple[_Entry, bytes, bytes]] = []
             self._domain_entries_by_key: _DomainLookup | dict = {}
             self._entry_index_generation: int | None = None
             self._entries_by_binding: _EntryKeys | dict = {}
@@ -523,7 +558,8 @@ class EmbeddedStore:
             # generations; the on-disk head remains authoritative.
             self._generation_parts_cache_generation: int | None = None
             self._generation_parts_cache: tuple[
-                list[_Entry], list[bytes], list[bytes]
+                list[_Entry] | _AppendRows[_Entry], list[bytes] | _AppendRows[bytes],
+                list[bytes] | _AppendRows[bytes],
             ] | None = None
             self._entry_logical_ids: _EntryKeys | set = set()
             self._max_entry_ordinal = 0
@@ -1119,7 +1155,7 @@ class EmbeddedStore:
         relations: list[bytes],
         provenance: list[bytes],
     ) -> bytes:
-        ordered = sorted(entries, key=_packed)
+        ordered = sorted(entries)
         raw = GENERATION_HEADER.pack(
             GENERATION_MAGIC,
             VERSION,
@@ -1129,7 +1165,7 @@ class EmbeddedStore:
             len(relations),
             len(provenance),
         )
-        raw += b"".join(entry._row for entry in ordered)
+        raw += b"".join(ordered)
         raw += b"".join(relations)
         raw += b"".join(provenance)
         return raw
@@ -1150,7 +1186,7 @@ class EmbeddedStore:
         """
         if generation < 1 or parent_generation != generation - 1:
             raise StoreIntegrityError("Store generation delta parent is not the prior generation")
-        ordered = sorted(entries, key=_packed)
+        ordered = sorted(entries)
         raw = GENERATION_DELTA_HEADER.pack(
             GENERATION_DELTA_MAGIC,
             VERSION,
@@ -1194,7 +1230,7 @@ class EmbeddedStore:
         # sequence. Validate all keys without two complete identity maps.
         n = len(previous_entries)
         if len(entries) >= n and entries[:n] == previous_entries:
-            _check_distinct_logical(sorted(entries, key=_packed))
+            _check_distinct_logical(sorted(entries))
             delta_entries = entries[n:]
         else:
             old_by_id = {entry.logical_id: entry for entry in previous_entries}
@@ -1264,20 +1300,20 @@ class EmbeddedStore:
                 logical = raw[offset:offset + 12]
                 while cursor < len(reuse) and reuse[cursor].logical_id < logical:
                     cursor += 1
-            if cursor < len(reuse) and raw.startswith(reuse[cursor]._row, offset):
+            if cursor < len(reuse) and raw.startswith(reuse[cursor], offset):
                 entry = reuse[cursor]
                 cursor += 1
             else:
                 entry = _Entry.from_record(raw, offset)
             offset += GENERATION_ENTRY.size
-            if entries and entries[-1]._row >= entry._row:
+            if entries and entries[-1] >= entry:
                 ordered = False
-            if entries and entries[-1]._row.startswith(entry.logical_id):
+            if entries and entries[-1].startswith(entry.logical_id):
                 raise StoreIntegrityError("Store generation repeats a logical object")
             entries.append(entry)
         if not ordered:
             # Accept older unordered tables without changing their observed order.
-            _check_distinct_logical(sorted(entries, key=_packed))
+            _check_distinct_logical(sorted(entries))
         relations_start = offset
         relations_end = relations_start + relation_count * RELATION_SIZE
         relations = [
@@ -1378,7 +1414,7 @@ class EmbeddedStore:
         # Only delta identities need a mutable map. The first twelve bytes
         # of each canonical row are the logical key, even for an older
         # unordered checkpoint. Sorting references never copies row bodies.
-        base_entries.sort(key=_packed)
+        base_entries.sort()
         changes: dict[bytes, _Entry] = {}
         relations = list(base_relations)
         provenance = list(base_provenance)
@@ -1399,13 +1435,13 @@ class EmbeddedStore:
             provenance.extend(delta_provenance)
         additions = []
         for key, updated in changes.items():
-            i = bisect_left(base_entries, key, key=_packed)
-            if i < len(base_entries) and base_entries[i]._row.startswith(key):
+            i = bisect_left(base_entries, key)
+            if i < len(base_entries) and base_entries[i].startswith(key):
                 base_entries[i] = updated
             else:
                 additions.append(updated)
         base_entries.extend(additions)
-        base_entries.sort(key=_packed)
+        base_entries.sort()
         return base_entries, relations, provenance
 
     def _parse_generation(self, raw: bytes, expected_generation: int) -> list[_Entry]:
@@ -4119,7 +4155,7 @@ class EmbeddedStore:
         self,
         generation: int,
         indexed: list[tuple[_Entry, bytes, bytes]],
-    ) -> list[tuple[_Entry, bytes, bytes]]:
+    ) -> Sequence[tuple[_Entry, bytes, bytes]]:
         lookup = _DomainLookup(indexed)
         self._domain_index = indexed
         self._domain_entries_by_key = lookup
@@ -4187,18 +4223,18 @@ class EmbeddedStore:
             self._known_versioned_bindings = None
         if self.current_generation != generation:
             return None
-        # Reuse immutable rows only after independent disk revalidation.
-        # Each handle retains its own lists for subsequent append operations.
-        self._cache_generation_parts(generation, *snapshot)
-        # Keep mutable containers independent across future writer appends.
-        self._domain_index = reader._domain_index.copy()
+        # Only read-only handles are eligible. Their verified base lists
+        # are replaced, never extended. The writer owns only new rows.
+        self._generation_parts_cache = tuple(_AppendRows(rows) for rows in snapshot)
+        self._generation_parts_cache_generation = generation
+        self._domain_index = _AppendRows(reader._domain_index)
         self._domain_entries_by_key = reader._domain_entries_by_key.fork(self._domain_index)
         self._domain_index_generation = generation
         return generation
 
     def _domain_binding_index(
         self, generation: int
-    ) -> list[tuple[_Entry, bytes, bytes]]:
+    ) -> Sequence[tuple[_Entry, bytes, bytes]]:
         if self._domain_index_generation == generation:
             return self._domain_index
 
@@ -4257,7 +4293,7 @@ class EmbeddedStore:
         self,
         generation: int,
         previous_entries: list[_Entry],
-        previous_index: list[tuple[_Entry, bytes, bytes]] | None,
+        previous_index: Sequence[tuple[_Entry, bytes, bytes]] | None,
         additions: tuple[tuple[_Entry, bytes, bytes], ...],
     ) -> None:
         """Carry verified binding metadata across this process's own append.

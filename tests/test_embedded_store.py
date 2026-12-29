@@ -1936,3 +1936,25 @@ def test_retired_reader_releases_directory_without_closing_vm_or_snapshot(tmp_pa
             assert owner.domain_bindings_at(1) == expected
             assert len(writer.domain_bindings_at(2)) == 2
         assert owner.get_bound_object(b"companion", b"second").payload == b"two"
+
+
+def test_multiple_companions_share_only_revalidated_prefix(tmp_path):
+    with _companion_fixture(tmp_path) as owner:
+        first, g = owner.open_writable_companion()
+        second, h = owner.open_writable_companion()
+        with first, second:
+            assert g == h == 1
+            for writer in (first, second):
+                assert writer._domain_index.base is owner._domain_index
+                for rows, original in zip(writer._generation_parts_cache,
+                                          owner._generation_parts_cache):
+                    assert rows.base is original and not rows.tail
+            first.release_companion_reader(owner)
+            first.put_bound_object(domain_schema=b"companion", domain_identity=b"new",
+                                   descriptor=b"v", payload=b"two", expected_generation=1)
+            assert first._domain_index[-1][2] == b"new"
+            assert len(first._generation_parts_cache[0].tail) == 1
+            assert not second._generation_parts_cache[0].tail
+            assert second.domain_bindings_at(1) == ((b"companion", b"target"),)
+            assert second.domain_bindings_at(2) == first.domain_bindings_at(2)
+            assert owner.domain_bindings_at(1) == ((b"companion", b"target"),)
