@@ -576,7 +576,7 @@ class EmbeddedStore:
             if self._session is None:
                 if self._explicit_runtime():
                     raise StoreError(StoreResultCode.DENIED, "Store runtime changed before admission")
-                self._session = StoreSession()
+                self._session = StoreSession(_resident=True)
             return self._session
 
     def _hash(self, value: bytes) -> bytes:
@@ -973,17 +973,7 @@ class EmbeddedStore:
             len(relations),
             len(provenance),
         )
-        raw += b"".join(
-            GENERATION_ENTRY.pack(
-                entry.logical_id,
-                entry.binding_id,
-                entry.representation_root,
-                entry.content_id,
-                entry.total_length,
-                entry.ordinal,
-            )
-            for entry in ordered
-        )
+        raw += b"".join(entry._row for entry in ordered)
         raw += b"".join(relations)
         raw += b"".join(provenance)
         return raw
@@ -1083,6 +1073,7 @@ class EmbeddedStore:
         self,
         raw: bytes,
         expected_generation: int,
+        reuse: Sequence[_Entry] = (),
     ) -> tuple[list[_Entry], list[bytes], list[bytes]]:
         if len(raw) < GENERATION_HEADER.size:
             raise StoreIntegrityError("Store generation is truncated")
@@ -1102,8 +1093,19 @@ class EmbeddedStore:
         entries: list[_Entry] = []
         seen: set[bytes] = set()
         offset = GENERATION_HEADER.size
+        # Both checkpoint and reconstructed reader normally use logical
+        # order. A miss (including noncanonical order) always decodes disk.
+        cursor = 0
         for _ in range(count):
-            entry = _Entry.from_record(raw, offset)
+            if reuse:
+                logical = raw[offset:offset + 12]
+                while cursor < len(reuse) and reuse[cursor].logical_id < logical:
+                    cursor += 1
+            if cursor < len(reuse) and raw.startswith(reuse[cursor]._row, offset):
+                entry = reuse[cursor]
+                cursor += 1
+            else:
+                entry = _Entry.from_record(raw, offset)
             offset += GENERATION_ENTRY.size
             if entry.logical_id in seen:
                 raise StoreIntegrityError("Store generation repeats a logical object")
@@ -1168,9 +1170,10 @@ class EmbeddedStore:
         self,
         generation: int,
         raw: bytes,
+        reuse: Sequence[_Entry] = (),
     ) -> tuple[list[_Entry], list[bytes], list[bytes]]:
         if raw[:2] == GENERATION_MAGIC:
-            return self._parse_generation_parts(raw, generation)
+            return self._parse_generation_parts(raw, generation, reuse)
         if raw[:2] != GENERATION_DELTA_MAGIC:
             raise StoreIntegrityError("Store generation encoding is unknown")
 
@@ -1198,7 +1201,8 @@ class EmbeddedStore:
             raise StoreIntegrityError("Store generation checkpoint encoding is unknown")
 
         base_entries, base_relations, base_provenance = self._parse_generation_parts(
-            selected_raw, selected_generation)
+            selected_raw, selected_generation, reuse)
+        del selected_raw
         entries_by_id = {entry.logical_id: entry for entry in base_entries}
         relations = list(base_relations)
         provenance = list(base_provenance)
@@ -2842,7 +2846,11 @@ class EmbeddedStore:
                 if self._domain_index_generation == observed
                 else None
             )
-            entries_by_binding = {entry.binding_id: entry for entry in old_entries}
+            # The batch only needs duplicate candidates for its own keys.
+            entries_by_binding = {
+                key: entry for entry in old_entries
+                if (key := entry.binding_id) in seen_bindings
+            }
             duplicate_results: list[CommitResult] = []
             new_items: list[tuple[BoundObjectInput, bytes, bytes]] = []
             for item, binding_id in zip(normalized, bindings, strict=True):
@@ -3981,7 +3989,13 @@ class EmbeddedStore:
             return None
         # A head number alone proves neither an unchanged generation nor
         # unchanged binding files. Never import payload or verification state.
-        if self._read_generation_parts(generation) != reader._generation_parts_cache:
+        snapshot = reader._generation_parts_cache
+        path = self.path / "generations" / f"{generation:016x}"
+        try:
+            observed = self._generation_parts_from_bytes(generation, path.read_bytes(), snapshot[0])
+        except FileNotFoundError as exc:
+            raise StoreIntegrityError(f"committed Store generation is missing: {generation}") from exc
+        if observed != snapshot:
             raise StoreIntegrityError("Store generation changed during writer open")
         self._known_versioned_bindings = self._versioned_binding_names(len(stamps))
         try:
@@ -3994,6 +4008,9 @@ class EmbeddedStore:
             self._known_versioned_bindings = None
         if self.current_generation != generation:
             return None
+        # Reuse immutable rows only after independent disk revalidation.
+        # Each handle retains its own lists for subsequent append operations.
+        self._cache_generation_parts(generation, *snapshot)
         # Keep mutable containers independent across future writer appends.
         self._domain_index = reader._domain_index.copy()
         self._domain_entries_by_key = reader._domain_entries_by_key.copy()

@@ -144,6 +144,10 @@ def _record_fields(value: dict[str, Any]) -> dict[str, dict[str, Any]]:
 class StoreSession:
     """One retained Store application artifact and MNCS application session."""
 
+    # Uninitialized ABI adapters default to the complete module surface.
+    # Constructed sessions each replace the fallback gate with a private one.
+    _resident = False
+    _gate = threading.RLock()
     _library: Any = None
     _library_lock = threading.Lock()
     _artifact: bytes | None = None
@@ -205,6 +209,14 @@ class StoreSession:
             )
         return entries
 
+    @staticmethod
+    def _file_digest(path: Path) -> str:
+        digest = hashlib.sha256()
+        with path.open("rb") as stream:
+            for block in iter(lambda: stream.read(256 * 1024), b""):
+                digest.update(block)
+        return digest.hexdigest()
+
     @classmethod
     def _artifact_identity_material(
         cls,
@@ -245,14 +257,14 @@ class StoreSession:
             },
             "compiler": {
                 "path": str(compiler),
-                "sha256": hashlib.sha256(compiler.read_bytes()).hexdigest(),
+                "sha256": cls._file_digest(compiler),
             },
             "target": target,
             "profile": relevant_environment,
             "bundle": {
                 "path": str(bundle_path) if bundle_path else "",
                 "sha256": (
-                    hashlib.sha256(bundle_path.read_bytes()).hexdigest()
+                    cls._file_digest(bundle_path)
                     if bundle_path and bundle_path.is_file()
                     else ""
                 ),
@@ -405,7 +417,8 @@ class StoreSession:
                 return cls._artifact
             store_root = _store_root()
             language = _language_root()
-            source = store_root / "src" / "store" / "application.mncs"
+            entry = "resident.mncs" if getattr(self, "_resident", False) else "application.mncs"
+            source = store_root / "src" / "store" / entry
             compiler = Path(
                 os.environ.get("MNCS_BIN", str(_language_target("mncs")))
             )
@@ -428,6 +441,9 @@ class StoreSession:
                 target=target,
                 environment=environment,
             )
+            # Admission of a broader module set must use exactly the same
+            # source tree, libraries, compiler, target and profile.
+            self._closure = {k: v for k, v in material.items() if k != "source"}
             if cls._artifact is not None and cls._artifact_key == key:
                 cls._last_artifact_cache_hit = True
                 return cls._artifact
@@ -506,7 +522,11 @@ class StoreSession:
                 cls._artifact = None
                 cls._artifact_key = None
 
-    def __init__(self, *, command_executor: object | None = None) -> None:
+    def __init__(self, *, command_executor: object | None = None,
+                 _resident: bool = False) -> None:
+        self._resident = _resident
+        self._closure = None
+        self._gate = threading.RLock()
         started = time.perf_counter()
         self._command_executor = command_executor
         library_started = time.perf_counter()
@@ -576,6 +596,26 @@ class StoreSession:
         request order and the whole batch is one call against this retained
         artifact/session; callers must not use this for dependent requests.
         """
+        with self._gate:
+            return self._invoke_batch(calls)
+
+    def _expand(self) -> None:
+        # Never reissue a failed call. Select the complete artifact before
+        # executing any member of a mixed batch and swap only after admission.
+        from .embedded import EmbeddedStore
+        if self._closure is None or EmbeddedStore._explicit_runtime():
+            raise StoreError(StoreResultCode.DENIED, "Store runtime changed before expansion")
+        with StoreSession() as full:
+            if self._closure != full._closure or self._library is not full._library:
+                raise StoreError(StoreResultCode.DENIED, "Store inputs changed before expansion")
+            self._handle, full._handle = full._handle, self._handle
+            self.artifact_sha256 = full.artifact_sha256
+            self.backend = full.backend
+            self.reused_session = full.reused_session
+            self.artifact_cache_hit = full.artifact_cache_hit
+            self._resident = False
+
+    def _invoke_batch(self, calls: list[dict[str, Any]]) -> list[dict[str, Any]]:
         if self._closed:
             raise StoreError(StoreResultCode.DENIED, "Store session is closed")
         if not isinstance(calls, list) or not calls:
@@ -609,6 +649,10 @@ class StoreSession:
             })
 
         started = time.perf_counter()
+        if self._resident and any(item["module"] not in (
+            "store.content.v1", "store.generation.v1", "store.recovery.v1"
+        ) for item in request):
+            self._expand()
         self.call_count += len(request)
         self.batch_count += 1
         profile = os.environ.get("MNCS_RUNTIME_PROFILE") is not None
@@ -1596,11 +1640,12 @@ class StoreSession:
         return as_int(_returned(output))
 
     def close(self) -> None:
-        if self._closed:
-            return
-        self._library.mncs_session_close(self._handle)
-        self._handle = None
-        self._closed = True
+        with self._gate:
+            if self._closed:
+                return
+            self._library.mncs_session_close(self._handle)
+            self._handle = None
+            self._closed = True
 
     def __del__(self) -> None:
         try:

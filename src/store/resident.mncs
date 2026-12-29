@@ -1,0 +1,13 @@
+mncs 0.18;
+
+// Minimum retained closure for ordinary publication. All call targets
+// belong to the same modules imported by store.application.v1.
+module store.resident.v1;
+
+use store.generation;
+use store.content;
+use store.recovery;
+
+fn provider_version() -> (result: u64) {
+    return 1;
+}
