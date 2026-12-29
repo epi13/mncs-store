@@ -276,8 +276,7 @@ fn offers(view: [byte; 256], level: u64) -> (result: bool) {
         return false;
     }
     let bits: u64 = fidelity_bits(view);
-    let shifted: u64 = bits / pow2(level);
-    return shifted % 2 == 1;
+    return (bits & pow2(level)) != 0;
 }
 
 fn pow2(level: u64) -> (result: u64) {
@@ -296,11 +295,7 @@ fn bitmap_with(bits: u64, level: u64) -> (result: u64) {
     if level > 5 {
         return bits;
     }
-    let bit: u64 = pow2(level);
-    if (bits / bit) % 2 == 1 {
-        return bits;
-    }
-    return bits +% bit;
+    return bits | pow2(level);
 }
 
 // The default envelope synthesized for objects stored before envelopes

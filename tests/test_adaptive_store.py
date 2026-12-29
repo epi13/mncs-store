@@ -1459,3 +1459,26 @@ def test_block_constrained_ranking_cross_backend(session, backend):
     assert as_int(require_returned(out['block'], 'covered winner')) == 1
     assert as_int(require_returned(out['reverse'], 'covered reverse')) == 0
     assert as_int(require_returned(out['invalid'], 'valid covered')) == 1
+
+
+@pytest.mark.parametrize("module", ["block", "plan", "envelope"])
+def test_mask_boundaries(module):
+    limit = 6 if module == "envelope" else 64
+    add = "bitmap_with" if module == "envelope" else "bit_add"
+    high = 1 << 63
+    calls = []
+    expected = {}
+    for index in [*range(limit), limit, (1 << 64) - 1]:
+        flag = 1 << index if index < limit else 0
+        for mask in (high | 1, high | 1 | flag):
+            key = str(len(calls))
+            args = [U64(mask), U64(index)]
+            calls.append((key, add, args))
+            expected[key] = mask | flag
+            if module != "envelope":
+                calls.append(("has" + key, "bit_set", args))
+                expected["has" + key] = bool(mask & flag)
+    out = call_many(f"src/store/{module}.mncs", f"store.{module}.v1", calls, RESEARCH)
+    for key, value in expected.items():
+        result = require_returned(out[key], key)
+        assert (as_bool if isinstance(value, bool) else as_int)(result) == value

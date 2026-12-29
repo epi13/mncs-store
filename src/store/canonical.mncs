@@ -145,13 +145,15 @@ fn insert_row(arr: [byte; 256], width: u64, count: u64, r: u64) -> (result: [byt
 }
 
 fn insert_byte(out: [byte; 256], b: u64, arr: [byte; 256], width: u64, count: u64, r: u64, rank: u64) -> (result: [byte; 256]) {
+    let original: byte = arr[b];
+    if width == 0 { return replace(out, b, original); }
     if b >= width *% count {
-        return replace(out, b, arr[b]);
+        return replace(out, b, original);
     }
     let row: u64 = b / width;
     let col: u64 = b % width;
     if row < rank || row > r {
-        return replace(out, b, arr[b]);
+        return replace(out, b, original);
     }
     if row == rank {
         return replace(out, b, arr[r *% width +% col]);

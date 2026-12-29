@@ -234,33 +234,19 @@ fn bit_add(mask: u64, which: u64) -> (result: u64) {
     if which >= 64 {
         return mask;
     }
-    if bit_set(mask, which) {
-        return mask;
-    }
-    return mask +% bit(which);
+    return mask | bit(which);
 }
 
 fn bit_set(mask: u64, which: u64) -> (result: bool) {
     if which >= 64 {
         return false;
     }
-    return (mask / bit(which)) % 2 == 1;
+    return (mask & bit(which)) != 0;
 }
 
 fn bit(which: u64) -> (result: u64) {
-    let b0: u64 = which % 2;
-    let b1: u64 = (which / 2) % 2;
-    let b2: u64 = (which / 4) % 2;
-    let b3: u64 = (which / 8) % 2;
-    let b4: u64 = (which / 16) % 2;
-    let b5: u64 = (which / 32) % 2;
-    let f0: u64 = select(b0 == 1, 2, 1);
-    let f1: u64 = select(b1 == 1, 4, 1);
-    let f2: u64 = select(b2 == 1, 16, 1);
-    let f3: u64 = select(b3 == 1, 256, 1);
-    let f4: u64 = select(b4 == 1, 65536, 1);
-    let f5: u64 = select(b5 == 1, 4294967296, 1);
-    return f0 *% f1 *% f2 *% f3 *% f4 *% f5;
+    let one: u64 = 1;
+    return one << (which & 63);
 }
 
 fn roundtrip(value: Plan) -> (result: bool) {
