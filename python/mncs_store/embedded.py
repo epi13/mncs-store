@@ -19,7 +19,7 @@ import time
 import threading
 from array import array
 from bisect import bisect_left
-from collections import ChainMap, OrderedDict
+from collections import OrderedDict
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -272,6 +272,105 @@ def _locate_logical(rows: Sequence[_Entry], logical: bytes) -> _Entry | None:
     return rows[pos] if pos < len(rows) and rows[pos]._row.startswith(logical) else None
 
 
+class _DomainLookup:
+    """Disposable accelerator over verified rows, with a hard slot budget.
+
+    Zero denotes an empty slot. Hashes only select candidates. Always
+    compare both complete byte strings, including on collision. Oversized
+    directories fall back to a single pass per batch without a larger map.
+    """
+
+    __slots__ = ("rows", "slots", "shared")
+    MAX_SLOTS = 524288
+
+    def __init__(self, rows):
+        self.rows = rows
+        self.shared = False
+        self._build()
+
+    def _build(self):
+        count = len(self.rows)
+        size = max(8, 1 << (count * 3 // 2).bit_length())
+        if size > self.MAX_SLOTS:
+            # Validation scratch is released before exposing the directory.
+            ordered = sorted(self.rows, key=lambda row: (row[1], row[2]))
+            for i in range(1, count):
+                if ordered[i - 1][1:] == ordered[i][1:]:
+                    raise StoreIntegrityError("Store generation repeats a domain binding")
+            self.slots = None
+            return
+        self.slots = array("I", [0]) * size
+        for i in range(count):
+            self._insert(i)
+
+    def _insert(self, i):
+        key = self.rows[i][1:]
+        slot = self._slot(key)
+        if self.slots[slot]:
+            raise StoreIntegrityError("Store generation repeats a domain binding")
+        self.slots[slot] = i + 1
+
+    def _slot(self, key):
+        mask = len(self.slots) - 1
+        pos = hash(key) & mask
+        while self.slots[pos]:
+            row = self.rows[self.slots[pos] - 1]
+            if row[1] == key[0] and row[2] == key[1]:
+                break
+            pos = (pos + 1) & mask
+        return pos
+
+    def fork(self, rows):
+        other = object.__new__(type(self))
+        other.rows = rows
+        other.slots = self.slots
+        other.shared = self.shared = True
+        return other
+
+    def extend(self, additions):
+        # Caller has checked both internal and existing duplicates.
+        start = len(self.rows)
+        self.rows.extend(additions)
+        if self.slots is None:
+            return
+        if len(self.rows) * 3 >= len(self.slots) * 2:
+            self._build()
+        else:
+            if self.shared:
+                self.slots = self.slots[:]
+            for i in range(start, len(self.rows)):
+                self._insert(i)
+        self.shared = False
+
+    def __len__(self):
+        return len(self.rows)
+
+    def get(self, key):
+        if self.slots is None:
+            for entry, schema, identity in self.rows:
+                if schema == key[0] and identity == key[1]:
+                    return entry
+            return None
+        position = self.slots[self._slot(key)]
+        return self.rows[position - 1][0] if position else None
+
+    def select(self, keys):
+        if self.slots is None:
+            wanted = set(keys)
+            return {(schema, identity): entry for entry, schema, identity in self.rows
+                    if (schema, identity) in wanted}
+        return {key: entry for key in keys if (entry := self.get(key)) is not None}
+
+    def __contains__(self, key):
+        return self.get(key) is not None
+
+    def __getitem__(self, key):
+        row = self.get(key)
+        if row is None:
+            raise KeyError(key)
+        return row
+
+
 class _EntryKeys:
     """Sorted references to packed records, with a bounded append buffer.
 
@@ -415,8 +514,7 @@ class EmbeddedStore:
             self._domain_index_generation: int | None = None
             self._binding_generations: array | None = None
             self._domain_index: list[tuple[_Entry, bytes, bytes]] = []
-            self._domain_entries_by_key: dict[tuple[bytes, bytes], _Entry] | ChainMap = {}
-            self._domain_entries_by_schema: dict[bytes, list[tuple[_Entry, bytes, bytes]]] = {}
+            self._domain_entries_by_key: _DomainLookup | dict = {}
             self._entry_index_generation: int | None = None
             self._entries_by_binding: _EntryKeys | dict = {}
             # A single exact-generation metadata view avoids reparsing an
@@ -3001,8 +3099,14 @@ class EmbeddedStore:
                 require_current_generation=True,
             )
             self._trip("before_artifact_preparation")
-            next_ordinal = max((entry.ordinal for entry in old_entries), default=observed) + 1
-            entries = list(old_entries)
+            # The parent has already been checked for duplicate logical
+            # objects. Only the incoming set can introduce a collision.
+            incoming = {logical for _, _, logical in new_items}
+            if len(incoming) != len(new_items) or any(
+                    entry.logical_id in incoming for entry in old_entries):
+                raise StoreIntegrityError("Store generation repeats a logical object")
+            next_ordinal = (domain_index_before[-1][0].ordinal if domain_index_before
+                            else max((e.ordinal for e in old_entries), default=observed)) + 1
             built: list[
                 tuple[BoundObjectInput, bytes, bytes, bytes, bytes, int]
             ] = []
@@ -3016,22 +3120,20 @@ class EmbeddedStore:
                 )
                 ordinal = next_ordinal + index
                 entry = _Entry(logical_id, binding_id, root, content_id, len(item.payload), ordinal)
-                entries.append(entry)
                 built.append((item, binding_id, logical_id, content_id, root, ordinal))
                 domain_index_additions.append(
                     (entry, item.domain_schema, item.domain_identity)
                 )
-            next_relations = old_relations + all_relations
-            next_provenance = old_provenance + all_provenance
-            generation_raw = self._generation_publication_bytes(
-                new_generation,
-                old_entries,
-                entries,
-                old_relations,
-                next_relations,
-                old_provenance,
-                next_provenance,
-            )
+            additions = [entry for entry, _, _ in domain_index_additions]
+            if new_generation % GENERATION_CHECKPOINT_INTERVAL == 0:
+                generation_raw = self._generation_bytes(
+                    new_generation, old_entries + additions,
+                    old_relations + all_relations, old_provenance + all_provenance,
+                )
+            else:
+                generation_raw = self._generation_delta_bytes(
+                    new_generation, observed, additions, all_relations, all_provenance,
+                )
             transaction, staged_generation, generation_digest = (
                 self._stage_generation_transaction(
                     observed, new_generation, generation_raw
@@ -3055,8 +3157,8 @@ class EmbeddedStore:
                 generation_digest,
             )
 
-            self._cache_generation_parts(
-                new_generation, entries, next_relations, next_provenance,
+            self._extend_generation_parts_cache(
+                observed, new_generation, additions, all_relations, all_provenance,
             )
 
             self._commit_feed_generation = None
@@ -3925,13 +4027,8 @@ class EmbeddedStore:
             self._domain_binding_index(generation)
 
         if self._domain_index_generation == generation:
-            by_key = self._domain_entries_by_key
-            for key in unique_keys:
-                entry = by_key.get(key)
-                if entry is not None:
-                    resolved_entries[key] = entry
-                else:
-                    missing_keys.append(key)
+            resolved_entries = self._domain_entries_by_key.select(unique_keys)
+            missing_keys = [key for key in unique_keys if key not in resolved_entries]
         else:
             missing_keys = unique_keys
 
@@ -4021,20 +4118,11 @@ class EmbeddedStore:
     def _set_domain_index(
         self,
         generation: int,
-        indexed: tuple[tuple[_Entry, bytes, bytes], ...],
+        indexed: list[tuple[_Entry, bytes, bytes]],
     ) -> list[tuple[_Entry, bytes, bytes]]:
-        by_key: dict[tuple[bytes, bytes], _Entry] = {}
-        by_schema_list: dict[bytes, list[tuple[_Entry, bytes, bytes]]] = {}
-        for row in indexed:
-            entry, schema, identity = row
-            key = (schema, identity)
-            if key in by_key:
-                raise StoreIntegrityError("Store generation repeats a domain binding")
-            by_key[key] = entry
-            by_schema_list.setdefault(schema, []).append(row)
-        self._domain_index = list(indexed)
-        self._domain_entries_by_key = by_key
-        self._domain_entries_by_schema = by_schema_list
+        lookup = _DomainLookup(indexed)
+        self._domain_index = indexed
+        self._domain_entries_by_key = lookup
         self._domain_index_generation = generation
         return self._domain_index
 
@@ -4104,12 +4192,7 @@ class EmbeddedStore:
         self._cache_generation_parts(generation, *snapshot)
         # Keep mutable containers independent across future writer appends.
         self._domain_index = reader._domain_index.copy()
-        # A read-only owner only replaces its map on rebuild/close. Keep
-        # the verified map as an immutable base, appending to a private layer.
-        self._domain_entries_by_key = ChainMap({}, reader._domain_entries_by_key)
-        self._domain_entries_by_schema = {
-            schema: rows.copy() for schema, rows in reader._domain_entries_by_schema.items()
-        }
+        self._domain_entries_by_key = reader._domain_entries_by_key.fork(self._domain_index)
         self._domain_index_generation = generation
         return generation
 
@@ -4166,7 +4249,7 @@ class EmbeddedStore:
         finally:
             self._known_versioned_bindings = None
 
-        result = self._set_domain_index(generation, tuple(indexed))
+        result = self._set_domain_index(generation, indexed)
         self._binding_generations = stamps
         return result
 
@@ -4193,17 +4276,12 @@ class EmbeddedStore:
             return
 
         by_key = self._domain_entries_by_key
-        by_schema = self._domain_entries_by_schema
         addition_keys = [(schema, identity) for _entry, schema, identity in additions]
         if (len(set(addition_keys)) != len(addition_keys)
-                or any(key in by_key for key in addition_keys)):
+                or by_key.select(addition_keys)):
             raise StoreIntegrityError("Store generation repeats a domain binding")
 
-        for row in additions:
-            entry, schema, identity = row
-            by_key[(schema, identity)] = entry
-            by_schema.setdefault(schema, []).append(row)
-            previous_index.append(row)
+        by_key.extend(additions)
         self._domain_index_generation = generation
 
     def find_bound_objects(
@@ -4233,8 +4311,8 @@ class EmbeddedStore:
 
         self._domain_binding_index(selected_generation)
         found: list[StoredObject] = []
-        for entry, _, identity in self._domain_entries_by_schema.get(schema_prefix, ()):
-            if not identity.startswith(identity_prefix):
+        for entry, schema, identity in self._domain_index:
+            if schema != schema_prefix or not identity.startswith(identity_prefix):
                 continue
             found.append(
                 self._read_entry(entry, selected_generation, verify_payload=True)
@@ -4812,15 +4890,29 @@ class EmbeddedStore:
             self._lifetime_lock_fd = None
             if descriptor is not None:
                 os.close(descriptor)
-            self._invalidate_generation_parts_cache()
-            self._invalidate_projection()
-            self._domain_index_generation = self._entry_index_generation = None
-            self._domain_index = []
-            self._domain_entries_by_key = {}
-            self._domain_entries_by_schema = {}
-            self._binding_generations = None
-            self._entries_by_binding = {}
-            self._entry_logical_ids = set()
+            self._drop_derived_state()
+
+    def release_companion_reader(self, reader: EmbeddedStore) -> None:
+        """Release a quiescent promotion owner's caches, keeping its VM and lock.
+
+        The caller must exclusively hold both handles. The owner remains a
+        usable reader and will verify from disk if it is used again.
+        """
+        if (reader is self or self.read_only or self._closed or reader._closed
+                or not reader.read_only or self.path != reader.path
+                or self.session is not reader.session):
+            raise StoreError(StoreResultCode.DENIED, "expected a live companion pair")
+        reader._drop_derived_state()
+
+    def _drop_derived_state(self) -> None:
+        self._invalidate_generation_parts_cache()
+        self._invalidate_projection()
+        self._domain_index_generation = self._entry_index_generation = None
+        self._domain_index = []
+        self._domain_entries_by_key = {}
+        self._binding_generations = None
+        self._entries_by_binding = {}
+        self._entry_logical_ids = set()
 
     def __del__(self) -> None:
         try:
