@@ -313,3 +313,15 @@ def test_standalone_compile_scratch(tmp_path, monkeypatch, mode):
     else:
         assert session._compile_artifact() == b"new artifact"
     assert len(outputs) == 1 and not outputs[0].exists()
+
+
+def test_admission_releases_only_matching_serialized_input(monkeypatch):
+    current = bytes(bytearray(b"artifact"))
+    older = bytes(bytearray(current))
+    monkeypatch.setattr(StoreSession, "_artifact", current)
+    monkeypatch.setattr(StoreSession, "_artifact_key", "newer")
+    StoreSession._release_input(older)
+    assert StoreSession._artifact is current
+    assert StoreSession._artifact_key == "newer"
+    StoreSession._release_input(current)
+    assert StoreSession._artifact is StoreSession._artifact_key is None

@@ -499,6 +499,13 @@ class StoreSession:
                 cls._write_cached_artifact(key, material, cls._artifact)
                 return cls._artifact
 
+    @classmethod
+    def _release_input(cls, admitted: bytes) -> None:
+        with cls._artifact_lock:
+            if cls._artifact is admitted:
+                cls._artifact = None
+                cls._artifact_key = None
+
     def __init__(self, *, command_executor: object | None = None) -> None:
         started = time.perf_counter()
         self._command_executor = command_executor
@@ -520,7 +527,12 @@ class StoreSession:
         # This is the artifact admission boundary for both freshly compiled
         # and cross-process cached bytes. No cached artifact reaches a call
         # until the embed library has accepted its identity and payload here.
-        self._handle = self._library.mncs_session_open(artifact, len(artifact))
+        try:
+            self._handle = self._library.mncs_session_open(artifact, len(artifact))
+        finally:
+            # The ABI admits a private module before returning. Release the
+            # serialized input on either outcome, preserving newer admissions.
+            self._release_input(artifact)
         self.session_open_seconds = time.perf_counter() - open_started
         if not self._handle:
             raw = self._library.mncs_last_error()
