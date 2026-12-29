@@ -141,6 +141,21 @@ def _record_fields(value: dict[str, Any]) -> dict[str, dict[str, Any]]:
     return {str(name): field for name, field in record["fields"]}
 
 
+_SELECTION = ("MNCS_STORE_ROOT", "MNCS_LANGUAGE_ROOT", "MNCS_BIN", "MNCS_EMBED_LIB")
+_PROFILE = ("MNCS_STDLIB_ROOT", "MNCS_LIBRARY_PATH", "MNCS_STDLIB_BUNDLE",
+            "MNCS_PROFILE", "MNCS_COMPILER_PROFILE", "MNCS_TARGET_PROFILE",
+            "MNCS_BACKEND_CONFIG")
+
+
+def _selected_sources() -> dict[str, str] | None:
+    """Only a complete, absolute runtime selection can outlive its scope."""
+    if os.environ.get("MNCS_STORE_ARTIFACT") or not all(
+            Path(os.environ.get(name, "")).is_absolute() for name in _SELECTION):
+        return None
+    return {name: os.environ[name] for name in (*_SELECTION, *_PROFILE)
+            if name in os.environ}
+
+
 class StoreSession:
     """One retained Store application artifact and MNCS application session."""
 
@@ -398,7 +413,8 @@ class StoreSession:
     def _compile_artifact(self) -> bytes:
         cls = type(self)
         with cls._artifact_lock:
-            configured_artifact = os.environ.get("MNCS_STORE_ARTIFACT")
+            selection = getattr(self, "_selection", None)
+            configured_artifact = None if selection else os.environ.get("MNCS_STORE_ARTIFACT")
             if configured_artifact:
                 artifact_path = Path(configured_artifact).expanduser().resolve()
                 if not artifact_path.is_file():
@@ -415,19 +431,22 @@ class StoreSession:
                 cls._artifact_key = None
                 cls._last_artifact_cache_hit = False
                 return cls._artifact
-            store_root = _store_root()
-            language = _language_root()
+            store_root = Path(selection["MNCS_STORE_ROOT"]).resolve() if selection else _store_root()
+            language = Path(selection["MNCS_LANGUAGE_ROOT"]).resolve() if selection else _language_root()
             entry = "resident.mncs" if getattr(self, "_resident", False) else "application.mncs"
             source = store_root / "src" / "store" / entry
-            compiler = Path(
-                os.environ.get("MNCS_BIN", str(_language_target("mncs")))
-            )
+            compiler = (Path(selection["MNCS_BIN"]) if selection else
+                        Path(os.environ.get("MNCS_BIN", str(_language_target("mncs")))))
             if not source.is_file() or not compiler.is_file():
                 raise StoreError(
                     StoreResultCode.PLATFORM_UNSUPPORTED,
                     f"Store compiler/source unavailable: {compiler}, {source}",
                 )
             environment = dict(os.environ)
+            if selection:
+                for name in (*_SELECTION, *_PROFILE, "MNCS_STORE_ARTIFACT"):
+                    environment.pop(name, None)
+                environment.update(selection)
             roots = _library_roots(language, environment)
             environment["MNCS_LIBRARY_PATH"] = os.pathsep.join(
                 [str(root) for root in roots] + [str(store_root / "src")]
@@ -444,6 +463,9 @@ class StoreSession:
             # Admission of a broader module set must use exactly the same
             # source tree, libraries, compiler, target and profile.
             self._closure = {k: v for k, v in material.items() if k != "source"}
+            if getattr(self, "_expected_closure", None) is not None and (
+                    self._closure != self._expected_closure):
+                raise StoreError(StoreResultCode.DENIED, "Store inputs changed before expansion")
             if cls._artifact is not None and cls._artifact_key == key:
                 cls._last_artifact_cache_hit = True
                 return cls._artifact
@@ -523,21 +545,30 @@ class StoreSession:
                 cls._artifact_key = None
 
     def __init__(self, *, command_executor: object | None = None,
-                 _resident: bool = False) -> None:
+                 _resident: bool | None = None,
+                 _parent: StoreSession | None = None) -> None:
+        self._selection = (_parent._selection if _parent is not None else
+                           _selected_sources() if command_executor is None else None)
+        self._expected_closure = _parent._closure if _parent is not None else None
+        if _resident is None:
+            _resident = bool(self._selection and (
+                Path(self._selection["MNCS_STORE_ROOT"]) / "src/store/resident.mncs"
+            ).is_file())
         self._resident = _resident
         self._closure = None
         self._gate = threading.RLock()
         started = time.perf_counter()
         self._command_executor = command_executor
         library_started = time.perf_counter()
-        self._library = self._load_library()
+        self._library = _parent._library if _parent is not None else self._load_library()
         self.library_load_seconds = time.perf_counter() - library_started
         artifact_started = time.perf_counter()
         artifact = self._compile_artifact()
         self.artifact_prepare_seconds = time.perf_counter() - artifact_started
         self.artifact_cache_hit = self._last_artifact_cache_hit
         self.artifact_sha256 = hashlib.sha256(artifact).hexdigest()
-        self.toolchain = os.environ.get("MNCS_BIN", str(_language_target("mncs")))
+        self.toolchain = (self._selection["MNCS_BIN"] if self._selection else
+                          os.environ.get("MNCS_BIN", str(_language_target("mncs"))))
         self.call_count = 0
         self.batch_count = 0
         self.request_transport_bytes = 0
@@ -603,9 +634,9 @@ class StoreSession:
         # Never reissue a failed call. Select the complete artifact before
         # executing any member of a mixed batch and swap only after admission.
         from .embedded import EmbeddedStore
-        if self._closure is None or EmbeddedStore._explicit_runtime():
+        if self._closure is None or (not self._selection and EmbeddedStore._explicit_runtime()):
             raise StoreError(StoreResultCode.DENIED, "Store runtime changed before expansion")
-        with StoreSession() as full:
+        with StoreSession(_resident=False, _parent=self) as full:
             if self._closure != full._closure or self._library is not full._library:
                 raise StoreError(StoreResultCode.DENIED, "Store inputs changed before expansion")
             self._handle, full._handle = full._handle, self._handle

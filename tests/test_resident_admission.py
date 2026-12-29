@@ -101,3 +101,46 @@ def test_checkpoint_shares_only_identical_rows():
     assert observed == disk
     assert observed[0] is prior[0]
     assert observed[1] != prior[2]
+
+
+def test_complete_selection_survives_restored_environment(admission, tmp_path, monkeypatch):
+    module = tmp_path / "src/store/resident.mncs"
+    module.parent.mkdir(parents=True)
+    module.touch()
+    with monkeypatch.context() as scoped:
+        for key in ("MNCS_LANGUAGE_ROOT", "MNCS_STORE_ROOT", "MNCS_BIN", "MNCS_EMBED_LIB"):
+            scoped.setenv(key, str(tmp_path))
+        scoped.delenv("MNCS_STORE_ARTIFACT", raising=False)
+        scoped.setenv("MNCS_PROFILE", "pinned")
+        scoped.setenv("UNRELATED", "not an admission input")
+        session = StoreSession()
+    with session:
+        assert session._selection["MNCS_PROFILE"] == "pinned"
+        assert "UNRELATED" not in session._selection
+        session.call("store.generation.v1", "cas_decide", [])
+        session.call("store.application.v1", "provider_version", [])
+        assert admission.executed == [b"resident", b"full"]
+
+
+def test_explicit_input_and_runner_keep_full_session(admission, monkeypatch, tmp_path):
+    module = tmp_path / "src/store/resident.mncs"
+    module.parent.mkdir(parents=True)
+    module.touch()
+    for key in ("MNCS_LANGUAGE_ROOT", "MNCS_STORE_ROOT", "MNCS_BIN", "MNCS_EMBED_LIB"):
+        monkeypatch.setenv(key, str(tmp_path))
+    with StoreSession(command_executor=object()) as s:
+        assert not s._resident
+    monkeypatch.setenv("MNCS_STORE_ARTIFACT", str(tmp_path / "custom"))
+    with StoreSession() as s:
+        assert not s._resident and s._selection is None
+
+
+def test_external_advance_shares_only_matching_rows():
+    from mncs_store.embedded import _Entry
+    store = object.__new__(EmbeddedStore)
+    base = _Entry(b"a"*12, b"b"*32, b"r"*32, b"c"*32, 1, 1)
+    addition = _Entry(b"d"*12, b"e"*32, b"f"*32, b"g"*32, 1, 2)
+    store._generation_parts_cache = ([base], [], [])
+    disk = store._generation_bytes(2, [base, addition], [], [])
+    entries, _, _ = store._generation_parts_from_bytes(2, disk)
+    assert entries == [base, addition] and entries[0] is base

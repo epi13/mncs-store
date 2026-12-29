@@ -1172,6 +1172,11 @@ class EmbeddedStore:
         raw: bytes,
         reuse: Sequence[_Entry] = (),
     ) -> tuple[list[_Entry], list[bytes], list[bytes]]:
+        # Share only byte-identical immutable rows across external advances.
+        # Never treat an older handle or generation number as disk evidence.
+        prior = getattr(self, "_generation_parts_cache", None)
+        if not reuse and prior is not None:
+            reuse = prior[0]
         if raw[:2] == GENERATION_MAGIC:
             return self._parse_generation_parts(raw, generation, reuse)
         if raw[:2] != GENERATION_DELTA_MAGIC:
@@ -4031,33 +4036,24 @@ class EmbeddedStore:
             key=lambda item: item.ordinal,
         )
         prev_gen = self._domain_index_generation
-        prev_by_binding: dict[bytes, tuple[_Entry, bytes, bytes]] | None = None
-        if (
-            prev_gen is not None
-            and 0 <= prev_gen < generation
-            and generation - prev_gen <= 128
-            and self._domain_index
-        ):
-            prev_by_binding = {
-                prev_entry.binding_id: (prev_entry, schema, identity)
-                for prev_entry, schema, identity in self._domain_index
-            }
-
-        versioned_hint = self._versioned_binding_names(len(entries)) if prev_by_binding is None else None
+        # Appends preserve ordinal order. Reuse requires exact row equality,
+        # and a displaced row must be read again from its binding file.
+        prior_rows = self._domain_index if (
+            prev_gen is not None and 0 < generation - prev_gen <= 128
+        ) else ()
+        versioned_hint = self._versioned_binding_names(len(entries)) if not prior_rows else None
         # On a cold reader retain just the publication stamp missing from
         # each decoded binding tuple. Incremental views rebuild on promotion.
-        stamps = (array("Q") if self.read_only and prev_by_binding is None
+        stamps = (array("Q") if self.read_only and not prior_rows
                   and self._generation_parts_cache_generation == generation else None)
         indexed: list[tuple[_Entry, bytes, bytes]] = []
         schemas: dict[bytes, bytes] = {}
         self._known_versioned_bindings = versioned_hint
         try:
-            for entry in entries:
-                if prev_by_binding is not None:
-                    cached = prev_by_binding.get(entry.binding_id)
-                    if cached is not None and cached[0] == entry:
-                        indexed.append(cached)
-                        continue
+            for position, entry in enumerate(entries):
+                if position < len(prior_rows) and prior_rows[position][0] == entry:
+                    indexed.append(prior_rows[position])
+                    continue
                 schema, identity, logical, content, root, binding_generation = self._read_binding(
                     entry.binding_id, entry.representation_root
                 )
