@@ -1311,8 +1311,8 @@ class StoreSession:
         """Fold the MNCS tournament over validated records.
 
         Returns (winning index, satisfies required fidelity, estimated
-        cost). Every comparison verdict is MNCS-computed; the host only
-        folds the total pairwise order.
+        cost). MNCS folds each page in order, with the previous winner
+        preceding up to seven new candidates.
         """
 
         records = [bytes(item) for item in records]
@@ -1323,15 +1323,20 @@ class StoreSession:
             self.validate_representation(record)
         self.validate_intent(intent)
         winner = 0
-        for index in range(1, len(records)):
-            verdict = self.rank_representations(records[winner], records[index], intent, require_blocks=require_blocks)
-            if verdict == 1:
-                winner = index
-            elif verdict != 0:
+        for start in range(1, len(records), 7):
+            indices = [winner, *range(start, min(start + 7, len(records)))]
+            page = {"sequence": {"values": [bytes_value(records[i]) for i in indices]}}
+            output = self.call(
+                "store.representation.v1", "page_choice",
+                [page, bytes_value(intent), {"boolean": {"value": require_blocks}}],
+            )
+            slot = as_int(_returned(output))
+            if not 0 <= slot < len(indices):
                 raise StoreError(
                     StoreResultCode.INTEGRITY_FAILURE,
                     "Store representation tournament reached no verdict",
                 )
+            winner = indices[slot]
         if require_blocks and self.representation_fields(records[winner])["block_count"] == 0:
             raise StoreError(StoreResultCode.DENIED, "Store has no block-covered representation", detail_code="REPRESENTATION_NOT_SELECTIVE")
         required = self.intent_fidelity(intent)

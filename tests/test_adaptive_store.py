@@ -1482,3 +1482,25 @@ def test_mask_boundaries(module):
     for key, value in expected.items():
         result = require_returned(out[key], key)
         assert (as_bool if isinstance(value, bool) else as_int)(result) == value
+
+
+def test_native_page_selection_preserves_ties_and_coverage(session):
+    intent = session.encode_intent(5, transfer=1000)
+
+    def rep(size, blocks=0):
+        return session.encode_representation(
+            fidelity=5, codec=0, codec_identity=ID_CODEC, stored=size, plain=size,
+            decode_class=0, first_block=0, block_count=blocks, root=DIGEST_A,
+            flags=3 if blocks else 1,
+        )
+
+    cheap, ordinary, covered = rep(5), rep(100), rep(200, 1)
+    for index in (0, 6, 7, 8, 14, 15):
+        rows = [ordinary] * 17
+        rows[index] = rows[-1] = cheap
+        assert session.select_representation(rows, intent) == (
+            index, True, session.estimate_cost(cheap, intent))
+        rows[16] = covered
+        assert session.select_representation(rows, intent, require_blocks=True)[0] == 16
+    with pytest.raises(StoreError, match="validation"):
+        session.select_representation([ordinary] * 8 + [bytes(128)], intent)

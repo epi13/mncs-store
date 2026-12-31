@@ -24,9 +24,9 @@ mncs 0.13;
 //   124..127 reserved (zero)
 //
 // Selection is a total pairwise tournament: `rank` deterministically
-// prefers one of two representations under an access intent, and the host
-// folds it over the table. Every comparison verdict is computed here; the
-// host only iterates.
+// prefers one of two representations under an access intent, and page_choice
+// folds that order over a bounded page. The host transports the winning
+// index between pages.
 module store.representation.v1;
 
 use store.codec;
@@ -385,4 +385,25 @@ fn roundtrip_fields(fidelity_value: u64, codec_value: u64, codec_identity_value:
         root: root_value,
         flags: flags_value
     });
+}
+
+// Fold a bounded page in input order. The first slot carries the prior
+// winner on continuation pages. Ties keep the earliest record. Index 8
+// means no verdict and must never be interpreted as a table position.
+fn page_choice(rows: [[byte; 128]; up_to 8], intent: [byte; 64], blocks: bool) -> (result: u64) {
+    if rows.len == 0 { return 8; }
+    iterate i over rows carrying best: u64 = 0 {
+        if best >= rows.len { return 8; }
+        let verdict: u64 = compare_candidate(rows[best], rows[i], intent, blocks, i);
+        if verdict > 1 { return 8; }
+        next best = select(verdict == 1, i, best);
+    }
+    return best;
+}
+
+fn compare_candidate(a: [byte; 128], b: [byte; 128], intent: [byte; 64], blocks: bool, index: u64) -> (result: u64) {
+    if validate_exact(b) != 0 { return 2; }
+    if index == 0 { return 0; }
+    if blocks { return rank_for_blocks(a, b, intent); }
+    return rank(a, b, intent);
 }
